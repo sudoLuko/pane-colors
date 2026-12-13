@@ -23,9 +23,12 @@
   <a href="docs/reference.md">Reference</a>
 </p>
 
+> **[See every look in your browser →](https://sudoluko.github.io/pane-colors/)**
+> Each one is drawn the way Claude Code and Codex show it: the 39 hand-tuned looks first, then the rest of Ghostty's themes.
+
 Start `claude` or `codex` in [Ghostty](https://ghostty.org) as usual and say "make this pane Dracula", or "Tokyo Night with a darker background and an orange cursor". The colors change in place while the agent keeps running. Say "restore my usual colors" to go back. One pane can be Dracula, the next Gruvbox, the next your own mix: a quick way to tell sessions apart.
 
-- **39 looks tuned by hand** for Claude Code, plus every other theme that ships with Ghostty (about 800) with sensible default rules.
+- **39 looks tuned by hand** for Claude Code. Every other theme that ships with Ghostty (about 780 more) works too, with default rules instead of hand tuning.
 - **Everything follows the look.** A small Claude Code theme makes Claude's own interface colors (prompt block, gray text, borders, accent, diffs) part of the look, not just the background.
 - **You can tune any look yourself**, live in the pane, with the arrow keys.
 - **Codex too**, with its own tuned version of a look when you want one.
@@ -86,7 +89,9 @@ Colors belong to the pane, not the session: they stay until you reset them or cl
 | Hand-tuned | 39 popular dark themes (Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night, Rose Pine, Kanagawa and more) | Each was adjusted and approved by eye in a real Claude Code pane: prompt block, gray text, borders, accent, diffs. The result line says `(tuned)` |
 | Everything else | The other themes that ship with Ghostty, and any in `~/.config/ghostty/themes/` | The default rules the hand-tuned batch converged on. The result line says `(house style)` |
 
-`--original` applies a theme exactly as published. Light themes work but none is hand-tuned yet.
+**Most themes are not hand-tuned.** Ghostty ships about 800 themes from the iTerm2-Color-Schemes collection, and only 39 of them have been adjusted and approved by eye. The rest get the default rules and have not been looked at one by one, so some will have weak contrast or an accent that does not suit them. If one you like looks off, `pane-colors tune "<name>"` lets you fix it in a minute, and `--original` applies it exactly as published.
+
+Light themes work but none is hand-tuned yet.
 
 ## Tune a look yourself
 
