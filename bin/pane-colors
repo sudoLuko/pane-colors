@@ -1,0 +1,1806 @@
+#!/usr/bin/python3
+"""Recolor the Ghostty pane that shows the calling agent's session.
+
+    pane-colors apply dracula                  any theme that ships with Ghostty
+    pane-colors apply "My Look"                or a preset of your own
+    pane-colors apply nord --bg '#1b2130' --ansi 9='#ff9e64'
+    pane-colors set --fg '#e6e6e6'             change single colors, keep the rest
+    pane-colors reset                          back to the colors in the Ghostty config
+    pane-colors themes [words]                 search the available looks
+    pane-colors show <name>                    print a look's colors
+    pane-colors preview                        print a test card in this pane
+    pane-colors example                        for an agent: show every kind of text it draws
+    pane-colors where                          which pane would be targeted, and why
+
+What can be set per pane (everything Ghostty accepts at runtime): the default
+text color, the background, the cursor, and all 256 palette slots. Slots 0-15
+are the ANSI colors that terminal programs name; 16-255 are the fixed color
+cube and grays. Selection, bold and cursor-text colors come from the Ghostty
+config only.
+
+The pane is found from the process that asked, never from window focus:
+the first parent process that owns a terminal is the client in the pane
+(Claude Code, a plain shell, Codex without its daemon). Codex's shared daemon
+has no such parent, so there the pane is matched by the thread id that its
+client shows in the pane title (see codex_pane()).
+Colors are sent as xterm OSC 10/11/12/4 sequences written to the pane's TTY.
+"""
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "0.1.0"
+ROOT = Path(os.path.realpath(__file__)).parent.parent     # this file is bin/pane-colors
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "pane-colors"
+# Your own presets win over tuned looks and Ghostty themes of the same name.
+PRESET_DIRS = [CONFIG / "pane-colors/presets"]
+# Looks adjusted and approved by eye. A name gives the tuned version; --original gives the
+# theme as Ghostty ships it. The ones that ship are in tuned/; the ones you approve yourself
+# with `tune` or `review` go under your config folder and win over a shipped look of the same
+# name, so an update never overwrites them. In the development checkout (the one with the
+# page sources) approvals go into tuned/ itself: that is how the shipped set is made.
+TUNED_DIR = ROOT / "tuned"
+AUTHOR = (ROOT / "gallery" / "build.py").is_file()
+SAVE_DIR = TUNED_DIR if AUTHOR else CONFIG / "pane-colors/tuned"
+CAPTURES = ROOT / "captures"
+THEME_DIRS = [
+    CONFIG / "ghostty/themes",
+    Path(os.environ.get("GHOSTTY_RESOURCES_DIR", "/nonexistent")) / "themes",
+    Path("/Applications/Ghostty.app/Contents/Resources/ghostty/themes"),
+    Path.home() / "Applications/Ghostty.app/Contents/Resources/ghostty/themes",
+]
+HEX = re.compile(r"#[0-9a-fA-F]{6}")
+TTY = re.compile(r"/dev/ttys\d+")
+THREAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+RESET = "\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\x1b]104\x1b\\"
+AGENTS = ("claude", "codex")
+# What people call a palette, where Ghostty's theme file is named differently
+# or comes in several variants. Only used when the name is not itself a look.
+ALIASES = {
+    "gruvbox": "Gruvbox Dark", "catppuccin": "Catppuccin Mocha", "everforest": "Everforest Dark Med",
+    "kanagawa": "Kanagawa Wave", "monokai": "Monokai Classic", "onedark": "Atom One Dark",
+    "onelight": "Atom One Light", "solarized": "iTerm2 Solarized Dark",
+    "solarizeddark": "iTerm2 Solarized Dark", "solarizedlight": "iTerm2 Solarized Light",
+    "githublight": "GitHub Light Default", "ayudark": "Ayu", "synthwave84": "Synthwave",
+    "tokyonightlight": "TokyoNight Day", "rosepinelight": "Rose Pine Dawn",
+}
+
+
+class Fail(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ looks
+#
+# A look is {"label", "foreground", "background", "cursor", "palette": {slot: color}}.
+# It comes from a preset (JSON, ours) or a Ghostty theme file, plus overrides.
+
+def squash(text):
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def color(value, what):
+    value = value if isinstance(value, str) else ""
+    if re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        value = "#" + value
+    if not HEX.fullmatch(value):
+        raise Fail(f"{what} must look like #RRGGBB, got {value!r}")
+    return value.lower()
+
+
+def catalog(original=False):
+    """{squashed name: (display name, kind, path)}; earlier directories win."""
+    found = {}
+    sources = [("preset", PRESET_DIRS, "*.json"), ("tuned", [SAVE_DIR, TUNED_DIR], "*.json"), ("theme", THEME_DIRS, "*")]
+    for kind, folders, pattern in sources:
+        if original and kind == "tuned":
+            continue
+        for folder in folders:
+            if not folder.is_dir():
+                continue
+            for path in sorted(folder.glob(pattern)):
+                if not path.is_file() or path.name.startswith("."):
+                    continue
+                name = path.name if kind == "theme" else path.stem
+                names = [name]
+                if kind != "theme":
+                    try:
+                        names.append(json.loads(path.read_text()).get("label") or name)
+                    except (ValueError, AttributeError):
+                        continue
+                for alias in names:
+                    found.setdefault(squash(alias), (names[-1], kind, path))
+    return found
+
+
+def find(name, known=None):
+    """Resolve what a person typed to one catalog entry, or explain the choices."""
+    known = known or catalog()
+    want = squash(name)
+    if not want:
+        raise Fail("no look named")
+    if want in known:
+        return known[want]
+    if squash(ALIASES.get(want, "")) in known:
+        return known[squash(ALIASES[want])]
+    words = [squash(w) for w in name.split()]
+    for test in (lambda key: key.startswith(want), lambda key: all(w in key for w in words)):
+        hits = sorted({entry for key, entry in known.items() if test(key)})
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            shown = ", ".join(repr(h[0]) for h in hits[:12]) + (" ..." if len(hits) > 12 else "")
+            raise Fail(f"{name!r} matches {len(hits)} looks: {shown}. Name one of them.")
+    import difflib
+    near = [known[k][0] for k in difflib.get_close_matches(want, list(known), n=5, cutoff=0.6)]
+    hint = f" Did you mean: {', '.join(repr(n) for n in near)}?" if near else ""
+    raise Fail(f"no look named {name!r}.{hint} `pane-colors themes <word>` searches all of them.")
+
+
+def read_theme(path):
+    """A Ghostty theme file: `key = value` lines; `palette = N=#rrggbb`."""
+    look = {"label": path.name, "palette": {}}
+    keys = {"foreground": "foreground", "background": "background", "cursor-color": "cursor"}
+    for line in path.read_text().splitlines():
+        key, sep, value = (part.strip() for part in line.partition("="))
+        try:
+            if key == "palette":
+                slot, _, shade = value.partition("=")
+                look["palette"][int(slot)] = color(shade.strip(), "palette")
+            elif key in keys:
+                look[keys[key]] = color(value, key)
+        except (Fail, ValueError):
+            continue  # a color Ghostty can name but we cannot send, e.g. "cell-foreground"
+    return look
+
+
+def read_preset(path, seen=()):
+    """Our JSON: optional "base" (another look), then any of foreground,
+    background, cursor, ansi (16 colors, or {slot: color}), palette ({slot: color})."""
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as error:
+        raise Fail(f"{path}: {error}")
+    look = {"palette": {}}
+    if data.get("base"):
+        if path in seen:
+            raise Fail(f"{path}: presets are based on each other in a circle")
+        look = load(data["base"], seen + (path,))
+    look["label"] = data.get("label") or path.stem
+    for key in ("foreground", "background", "cursor"):
+        if data.get(key):
+            look[key] = color(data[key], f"{path.name} {key}")
+    ansi = data.get("ansi") or {}
+    if isinstance(ansi, list):
+        ansi = dict(enumerate(ansi))
+    for slot, shade in list(ansi.items()) + list((data.get("palette") or {}).items()):
+        look["palette"][slot_number(slot)] = color(shade, f"{path.name} slot {slot}")
+    if data.get("claude"):  # hand-picked colors for Claude Code's interface, by token name
+        look["claude"] = {**(look.get("claude") or {}), **data["claude"]}
+    if data.get("codex"):   # the same look as tuned for a pane running Codex: see for_codex()
+        look["codex"] = data["codex"]
+    return look
+
+
+def load(name, seen=(), original=False):
+    _display, kind, path = find(name, catalog(original))
+    look = read_theme(path) if kind == "theme" else read_preset(path, seen)
+    look["kind"] = kind
+    return house(look) if kind == "theme" and not original else look
+
+
+def for_codex(look):
+    """The look as tuned for Codex, if it has such a version. Codex draws from the pane's
+    background, text color and the 16 ANSI slots only, so that is all a Codex version holds;
+    a look without one is applied to Codex as it is."""
+    extra = look.get("codex")
+    if not extra:
+        return look
+    for key in ("background", "foreground", "cursor"):
+        if extra.get(key):
+            look[key] = color(extra[key], f"codex {key}")
+    for slot, shade in enumerate(extra.get("ansi") or []):
+        look["palette"][slot] = color(shade, f"codex slot {slot}")
+    look["for_codex"] = True
+    return look
+
+
+def slot_number(text):
+    try:
+        slot = int(text)
+    except (TypeError, ValueError):
+        slot = -1
+    if not 0 <= slot <= 255:
+        raise Fail(f"a palette slot is a number from 0 to 255, got {text!r}")
+    return slot
+
+
+def override(look, args):
+    """Apply --fg/--bg/--cursor/--ansi from the command line onto a look."""
+    for key, value in (("foreground", args.fg), ("background", args.bg), ("cursor", args.cursor)):
+        if value:
+            look[key] = color(value, key)
+    for item in args.ansi or []:
+        slot, sep, shade = item.partition("=")
+        if not sep:
+            raise Fail(f"--ansi takes SLOT=#RRGGBB, got {item!r}")
+        look["palette"][slot_number(slot)] = color(shade, f"slot {slot}")
+    chosen = {}
+    for item in args.role or []:
+        token, sep, shade = item.partition("=")
+        if not sep:
+            raise Fail(f"--role takes TOKEN=#RRGGBB, got {item!r}")
+        chosen[token] = color(shade, token)
+    return look, chosen
+
+
+def payload(look):
+    parts = []
+    for code, key in ((10, "foreground"), (11, "background"), (12, "cursor")):
+        if look.get(key):
+            parts.append(f"\x1b]{code};{look[key]}\x1b\\")
+    slots = sorted(look.get("palette", {}).items())
+    for start in range(0, len(slots), 16):  # 16 slots per sequence keeps each one short
+        pairs = ";".join(f"{slot};{shade}" for slot, shade in slots[start:start + 16])
+        parts.append(f"\x1b]4;{pairs}\x1b\\")
+    if not parts:
+        raise Fail("nothing to set: give a look, or --bg, --fg, --cursor or --ansi")
+    return "".join(parts)
+
+
+def is_light(look):
+    shade = look.get("background")
+    if not shade:
+        return None
+    r, g, b = (int(shade[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 140
+
+
+# ------------------------------------------------------- Claude Code's own colors
+#
+# Claude Code's default theme draws its interface in fixed colors, so a look can only change
+# what is behind and around them. Its custom themes can instead point each interface color at
+# a slot of the terminal's 256-color palette. `pane-colors claude-theme` writes such a theme:
+# every token below is drawn with the slot next to it. roles() decides what a look puts in
+# each slot, so the accent, gray text, prompt block, borders and diffs all belong to the look.
+#
+# The slots are ones whose stock xterm color is already a fair stand-in for the token on a
+# dark pane, so a pane with no look applied still reads normally, and other programs that use
+# the same slot get a color of the same kind.
+ROLE_SLOTS = {
+    "text": 255, "inverseText": 16,
+    "claude": 173, "claudeShimmer": 216, "briefLabelClaude": 173,
+    "inactive": 246, "inactiveShimmer": 250, "subtle": 240,
+    "promptBorder": 244, "promptBorderShimmer": 248,
+    "suggestion": 147, "permission": 111, "permissionShimmer": 153, "remember": 110,
+    "success": 71, "error": 204, "warning": 214, "warningShimmer": 221, "merged": 141,
+    "planMode": 73, "autoAccept": 135, "bashBorder": 205, "ide": 68,
+    "fastMode": 208, "fastModeShimmer": 215,
+    "diffAdded": 22, "diffRemoved": 52, "diffAddedDimmed": 22, "diffRemovedDimmed": 52,
+    "diffAddedWord": 28, "diffRemovedWord": 88,
+    "userMessageBackground": 237, "userMessageBackgroundHover": 238,
+    "bashMessageBackgroundColor": 236, "memoryBackgroundColor": 235,
+    "composerSidebarBackground": 235, "selectionBg": 24,
+    "clawd_body": 167, "clawd_background": 16,   # the mascot and its cut-outs
+}
+
+
+def claude_theme():
+    return {
+        "name": "Pane colors",
+        "base": "dark-ansi",
+        "overrides": {token: f"ansi256({slot})" for token, slot in ROLE_SLOTS.items()},
+    }
+
+
+def rgb(shade):
+    return [int(shade[i:i + 2], 16) for i in (1, 3, 5)]
+
+
+def to_hex(values):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(v))) for v in values)
+
+
+def mix(top, base, share):
+    """`share` of top over base; colors as [r, g, b]."""
+    return [t * share + b * (1 - share) for t, b in zip(top, base)]
+
+
+def luminance(values):
+    parts = [v / 255 for v in values]
+    r, g, b = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in parts]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def ratio(a, b):
+    x, y = luminance(a), luminance(b)
+    return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+
+
+def readable(shade, behind, toward, bar):
+    """`shade`, moved toward `toward` only as far as it takes to stand `bar`:1 off `behind`."""
+    out, share = shade, 0.0
+    while ratio(out, behind) < bar and share < 1:
+        share += 0.02
+        out = mix(toward, shade, share)
+    return out
+
+
+# The numbers in roles() and house() come from the first sign-off pass (2026-12-12): 39 popular
+# dark looks adjusted and approved by eye with `pane-colors tune`. Nearly every one ended with
+# body text 30% toward white, gray text and the input border near 80% of the text color, the
+# accent and mascot in the look's red lifted 0 to 30%, diff fills at 26 to 40%, and the prompt
+# block left neutral at 7 to 14%. No light look was in that pass.
+
+def house(look):
+    """A Ghostty theme nobody has signed off, given the body text the approved looks ended with."""
+    if look.get("background") and look.get("foreground") and not is_light(look):
+        look["foreground"] = to_hex(mix([255, 255, 255], rgb(look["foreground"]), 0.3))
+        look["styled"] = True
+    return look
+
+
+def word_fill(hue, bg):
+    """The fill behind the changed words of a diff line. 65%: in the diff recheck (2026-12-12)
+    it was set to 60 or 70% by eye on all ten looks, well above the line fill."""
+    return mix(hue, bg, 0.65)
+
+
+def roles(look):
+    """{token: color} for Claude Code's interface on this look, derived from the look itself:
+    grays and panels are mixes of its text and background, accents are its own hues."""
+    bg, fg = rgb(look["background"]), rgb(look["foreground"])
+    slot = lambda n: rgb(look["palette"].get(n) or look["foreground"])
+    text = lambda shade, bar=4.5: readable(shade, bg, fg, bar)        # colored text on the pane
+    lift = lambda shade: mix(fg, shade, 0.3)                          # the brighter half of a shimmer
+    red, green, yellow, blue, magenta, cyan = (slot(n) for n in range(1, 7))
+
+    def fill(tint, share):                                            # a panel body text must read on
+        out = mix(tint, bg, share)
+        while ratio(fg, out) < 4.5 and share > 0.02:
+            share -= 0.02
+            out = mix(tint, bg, share)
+        return out
+
+    orange = text(mix(red, yellow, 0.5))                              # the look's own orange
+    accent = text(mix(fg, red, 0.15))                                 # its red, lifted a little
+    gray = text(mix(fg, bg, 0.82))
+    border = mix(fg, bg, 0.80)
+    out = {
+        "text": fg, "inverseText": bg,
+        "claude": accent, "claudeShimmer": lift(accent), "briefLabelClaude": accent,
+        "inactive": gray, "inactiveShimmer": mix(fg, gray, 0.5),
+        "subtle": readable(mix(fg, bg, 0.28), bg, fg, 1.6),
+        "promptBorder": border, "promptBorderShimmer": mix(fg, border, 0.4),
+        "suggestion": text(slot(12)), "permission": text(blue), "permissionShimmer": lift(text(blue)),
+        "remember": text(slot(14)),
+        "success": text(green), "error": text(red), "warning": text(yellow), "warningShimmer": lift(text(yellow)),
+        "merged": text(magenta), "planMode": text(cyan), "autoAccept": text(slot(13)),
+        "bashBorder": text(magenta), "ide": text(blue),
+        "fastMode": orange, "fastModeShimmer": lift(orange),
+        "clawd_body": accent, "clawd_background": bg,
+        "diffAdded": fill(green, 0.32), "diffRemoved": fill(red, 0.32),
+        "diffAddedWord": word_fill(green, bg), "diffRemovedWord": word_fill(red, bg),
+        "userMessageBackground": fill(fg, 0.1), "userMessageBackgroundHover": fill(fg, 0.14),
+        "bashMessageBackgroundColor": fill(magenta, 0.1), "memoryBackgroundColor": fill(blue, 0.1),
+        "composerSidebarBackground": fill(fg, 0.06), "selectionBg": fill(blue, 0.35),
+    }
+    out["diffAddedDimmed"], out["diffRemovedDimmed"] = out["diffAdded"], out["diffRemoved"]
+    return {token: to_hex(shade) for token, shade in out.items()}
+
+
+def with_roles(look, chosen=None):
+    """Put Claude Code's colors into the look's palette; `chosen` are hand-picked ones."""
+    if not (look.get("background") and look.get("foreground")):
+        return look
+    values = {}
+    # Later sources win, also where two tokens share a slot: the look's own rules, then what
+    # its preset fixes, then what was asked for on the command line.
+    for source in (roles(look), look.get("claude") or {}, chosen or {}):
+        for token, shade in source.items():
+            if token not in ROLE_SLOTS:
+                raise Fail(f"no Claude Code color named {token!r}. `pane-colors roles` lists them.")
+            look["palette"][ROLE_SLOTS[token]] = color(shade, token)
+            values[token] = shade
+    look["claude"] = values
+    return look
+
+
+# --------------------------------------------------------------- showing
+
+def swatch(shade):
+    r, g, b = (int(shade[i:i + 2], 16) for i in (1, 3, 5))
+    return f"\x1b[48;2;{r};{g};{b}m    \x1b[0m"
+
+
+def show(look, colorful):
+    rows = [(key, look.get(key)) for key in ("background", "foreground", "cursor")]
+    rows += [(f"slot {slot}", shade) for slot, shade in sorted(look["palette"].items())]
+    print(look.get("label", ""))
+    for name, shade in rows:
+        if shade:
+            print(f"  {name:11} {shade}" + (f"  {swatch(shade)}" if colorful else ""))
+
+
+NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+
+
+def preview():
+    """A test card drawn with the pane's current colors."""
+    e = "\x1b["
+    out = [f"{e}1mpane-colors test card{e}0m  every line below is drawn with this pane's current colors", ""]
+    out.append(f"default text   {e}1mbold{e}0m   {e}2mdim{e}0m   {e}3mitalic{e}0m   {e}4munderline{e}0m   {e}7m inverse {e}0m")
+    out.append("")
+    out.append("slots 0-15: the ANSI colors programs ask for by name")
+    for base, label in ((0, "normal"), (8, "bright")):
+        text = "".join(f"{e}38;5;{base + i}m{NAMES[i]:<9}{e}0m" for i in range(8))
+        block = "".join(f"{e}48;5;{base + i}m         {e}0m" for i in range(8))
+        nums = "".join(f"{base + i:<9}" for i in range(8))
+        out += [f"  {label:7}{text}", f"         {block}", f"         {e}2m{nums}{e}0m"]
+    out.append("")
+    out.append("slots 16-231: color cube      slots 232-255: grays")
+    for row in range(6):
+        cube = "".join(f"{e}48;5;{16 + row * 36 + i}m {e}0m" for i in range(36))
+        gray = "".join(f"{e}48;5;{232 + row * 4 + i}m  {e}0m" for i in range(4))
+        out.append(f"  {cube}   {gray}")
+    out.append("")
+    ramp = "".join(f"{e}48;2;{int(255 * i / 47)};{int(120 + 60 * i / 47)};{int(255 - 255 * i / 47)}m {e}0m" for i in range(48))
+    out.append(f"  {ramp}  direct RGB: a program's own colors, no palette can change these")
+    out.append("")
+    out.append("Not settable per pane: selection, bold and cursor-text colors (Ghostty config only).")
+    print("\n".join(out))
+
+
+# ---------------------------------------------------------------- example
+#
+# A pane's colors change text that is already on screen, so one reply holding every kind of
+# text is enough to judge looks by: the user asks for a look, the sample above changes.
+# The agent has to produce it itself, because only its own tool calls and its own reply are
+# drawn in its interface styles. `pane-colors example` hands it the script.
+
+EXAMPLE_FILE = '''def greet(name, excited=False):
+    """Return a friendly greeting for name."""
+    greeting = f"Hello, {name}"
+    count = 3
+    return greeting
+'''
+EXAMPLE_EDIT = (
+    ('    """Return a friendly greeting for name."""', '    """Return a greeting for name."""'),
+    ('    greeting = f"Hello, {name}"', '    message = f"Hello, {name}!"'),
+    ("    return greeting", "    return message"),
+)
+EXAMPLE_REPLY = '''## Pane colors sample
+
+Body text with **bold**, *italic*, ~~struck~~ and `inline code`, plus a [link](https://ghostty.org).
+
+> A quoted line, the way notes and citations look.
+
+- A bullet with `code` in it
+- A second bullet
+  - A nested one
+1. First step
+2. Second step
+
+| Kind | Example |
+| --- | --- |
+| Number | `42` |
+| Text | `"hello"` |
+
+```python
+# A comment
+import os
+from dataclasses import dataclass
+
+@dataclass
+class Pane:
+    name: str
+    slots: int = 256
+
+def describe(pane: Pane) -> str:
+    if pane.slots > 16 and pane.name is not None:
+        return f"{pane.name} has {pane.slots} slots"
+    return "plain"
+
+print(describe(Pane("demo")), len(os.environ), True, None)
+```
+
+```diff
+- a removed line
++ an added line
+```
+
+```bash
+pane-colors apply dracula --bg '#1b2130'   # then: pane-colors reset
+```
+
+Ask for any look and everything above changes with it.'''
+
+
+def example():
+    import tempfile
+    folder = Path(tempfile.gettempdir()) / "pane-colors-example"
+    folder.mkdir(exist_ok=True)
+    path = folder / "greet.py"
+    bar = "-" * 24
+    print("pane-colors example: three steps that put every kind of text on screen in this pane.")
+    print("Do them in order, with your own tools, and add no words of your own.\n")
+    print(f"1. Write this file with your file-writing tool, replacing it if it exists: {path}")
+    print(f"{bar} file\n{EXAMPLE_FILE}{bar}")
+    print("\n2. Edit that file with your file-editing tool (one edit if you can), so a diff is shown:")
+    for old, new in EXAMPLE_EDIT:
+        print(f"     {old.strip()}   ->   {new.strip()}")
+    print("\n3. Reply with exactly the message between the lines below, as Markdown, and nothing else.")
+    print("   If a step above was refused, skip it and still send the message.")
+    print(f"{bar} message\n{EXAMPLE_REPLY}\n{bar}")
+
+
+# ---------------------------------------------------------- finding the pane
+
+def process(pid):
+    """(ppid, tty path or None, command) for a pid, or None if it is gone."""
+    out = subprocess.run(
+        ["/bin/ps", "-o", "ppid=,tty=,command=", "-p", str(pid)],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if not out:
+        return None
+    ppid, tty, command = (out.split(None, 2) + [""])[:3]
+    return int(ppid), (f"/dev/{tty}" if tty.startswith("ttys") else None), command
+
+
+def ancestors(pid):
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        info = process(pid)
+        if not info:
+            return
+        yield (pid, *info)
+        pid = info[0]
+
+
+def resolve(explicit=None):
+    """Return (tty path, how it was found).
+
+    Environment variables alone are never trusted: the Codex daemon hands its
+    commands whatever environment it happened to start with, which can name a
+    different pane. Only the live parent chain and the pane's own title count.
+    """
+    if explicit:
+        return explicit, "given with --tty"
+
+    for pid, _ppid, tty, command in ancestors(os.getppid()):
+        words = command.split()
+        if words and os.path.basename(words[0]) == "codex" and "app-server" in words[1:3]:
+            # Codex's shared daemon: it serves every Codex pane, so the chain
+            # ends here and says nothing about which pane asked.
+            return codex_pane()
+        if tty:
+            name = os.path.basename(command.split()[0]) if command else "?"
+            if str(pid) == os.environ.get("CLAUDE_PID"):
+                name = "Claude Code client"
+            return tty, f"{name}, pid {pid}"
+
+    if os.environ.get("CODEX_THREAD_ID"):
+        return codex_pane()
+    raise Fail(
+        "could not tell which terminal pane this request came from: no parent "
+        "process has a terminal. Run it from the agent session shown in the pane."
+    )
+
+
+LIST_TERMINALS = """
+if application "Ghostty" is running then
+  tell application "Ghostty"
+    set out to ""
+    repeat with t in terminals
+      set out to out & (tty of t) & (character id 31) & (pid of t) & (character id 31) & (name of t) & (character id 30)
+    end repeat
+    return out
+  end tell
+end if
+"""
+
+
+def ghostty_terminals():
+    """[(tty path, foreground pid, title)] for every open Ghostty pane."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-e", LIST_TERMINALS],
+            capture_output=True, text=True, timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        raise Fail("Ghostty did not answer. macOS may be waiting for you to allow this program to control Ghostty.")
+    if result.returncode != 0:
+        raise Fail(f"could not ask Ghostty for its panes: {result.stderr.strip()}")
+    panes = []
+    for item in result.stdout.split("\x1e"):
+        fields = item.strip("\n").split("\x1f", 2)
+        if len(fields) == 3 and fields[0]:
+            panes.append((fields[0], fields[1], fields[2]))
+    return panes
+
+
+def runs_codex(pid):
+    info = process(pid) if pid.isdigit() else None
+    words = info[2].split() if info else []
+    return bool(words) and os.path.basename(words[0]) == "codex"
+
+
+def codex_pane():
+    """Find the pane whose Codex client is showing the thread that called us.
+
+    Each Codex client writes its current thread id into its own pane title when
+    `thread-id` is listed in tui.terminal_title (Codex shortens it to 29
+    characters). Ghostty reports every pane's title, TTY and foreground
+    process, so the title is an exact, focus-independent link from thread to
+    pane. A sub-agent's commands carry the sub-agent's thread id, which no pane
+    shows, so the root thread (CODEX_SESSION_ID) is tried second.
+    """
+    threads = [os.environ.get(name, "") for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID")]
+    threads = [t for i, t in enumerate(threads) if THREAD.fullmatch(t) and t not in threads[:i]]
+    if not threads:
+        raise Fail("this looks like a Codex session but CODEX_THREAD_ID is not set, so the pane cannot be identified")
+    panes = ghostty_terminals()
+    for thread in threads:
+        shown = [tty for tty, pid, title in panes if thread[:29] in title and runs_codex(pid)]
+        if len(shown) == 1:
+            return shown[0], f"Codex thread {thread} in the pane title"
+        if shown:
+            raise Fail(f"Codex thread {thread} is open in {len(shown)} panes ({', '.join(shown)}); cannot tell which one asked")
+    raise Fail(
+        f"no Ghostty pane running codex shows thread {threads[0]} in its title. The pane's "
+        "Codex client must list thread-id in tui.terminal_title (~/.codex/config.toml) and "
+        "have been started after that was set; restart codex in that pane."
+    )
+
+
+# ------------------------------------------------------------------ writing
+
+def send(tty, data):
+    if not TTY.fullmatch(tty):
+        raise Fail(f"{tty} is not a terminal device path")
+    try:
+        info = os.stat(tty)
+    except OSError as error:
+        raise Fail(f"{tty}: {error.strerror}")
+    if not stat.S_ISCHR(info.st_mode) or info.st_uid != os.getuid():
+        raise Fail(f"{tty} is not a terminal owned by you")
+    try:
+        fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY)
+    except OSError as error:
+        hint = ""
+        if error.errno == 1:  # EPERM: a sandbox, since the owner check passed
+            hint = " (blocked by the command sandbox; this command has to run outside it)"
+        raise Fail(f"cannot open {tty}: {error.strerror}{hint}")
+    try:
+        # One write() so the sequences reach the terminal together.
+        os.write(fd, data.encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def foreground_agent(tty):
+    """Name of the agent program in the pane's foreground, if any."""
+    out = subprocess.run(
+        ["/bin/ps", "-o", "stat=,command=", "-t", tty[len("/dev/"):]],
+        capture_output=True, text=True,
+    ).stdout
+    for line in out.splitlines():
+        state, _, command = line.strip().partition(" ")
+        words = command.split()
+        name = os.path.basename(words[0]) if words else ""
+        if "+" in state and name in AGENTS:
+            return name
+    return None
+
+
+NUDGE = """
+on run argv
+  if application "Ghostty" is running then
+    tell application "Ghostty" to perform action (item 2 of argv) on (first terminal whose tty is (item 1 of argv))
+  end if
+end run
+"""
+
+
+def nudge(tty, light):
+    """Tell the agent in the pane that the terminal's colors changed.
+
+    Codex and Claude Code read the terminal's colors at startup and subscribe
+    to color-scheme reports (DEC mode 2031). Ghostty sends that report only
+    for config changes, so we have it deliver one; the agent then re-reads the
+    colors and redraws its own shaded areas to match. Only sent to a program
+    known to listen: a shell would print the report as stray characters.
+    """
+    if not foreground_agent(tty):
+        return False
+    report = f"csi:?997;{2 if light else 1}n"
+    try:
+        done = subprocess.run(
+            ["/usr/bin/osascript", "-e", NUDGE, tty, report],
+            capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return done.returncode == 0
+
+
+def record(tty, action, how):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(STATE / "log.jsonl", "a") as log:
+            log.write(json.dumps({"time": round(time.time(), 3), "tty": tty, "action": action, "how": how}) + "\n")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------- what a pane is wearing
+#
+# The look last applied to each pane is kept, so `set` can be read as a change to it and
+# a review can save exactly what is on screen.
+
+def pane_file(tty):
+    return STATE / "panes" / (os.path.basename(tty) + ".json")
+
+
+def remember(tty, look):
+    try:
+        pane_file(tty).parent.mkdir(parents=True, exist_ok=True)
+        kept = {key: look.get(key) for key in ("label", "kind", "background", "foreground", "cursor", "claude")}
+        kept["version"] = look.get("version", version(look))
+        kept["changed"] = look.get("changed", [])
+        kept["palette"] = {str(slot): shade for slot, shade in look.get("palette", {}).items()}
+        pane_file(tty).write_text(json.dumps(kept))
+    except OSError:
+        pass
+
+
+def recall(tty):
+    try:
+        look = json.loads(pane_file(tty).read_text())
+    except (OSError, ValueError):
+        return None
+    look["palette"] = {int(slot): shade for slot, shade in look.get("palette", {}).items()}
+    return look
+
+
+def version(look):
+    """Which version of a look this is, as the result line and `info` name it."""
+    return ("tuned for Codex" if look.get("for_codex") else "tuned" if look.get("kind") == "tuned"
+            else "house style" if look.get("styled") else "")
+
+
+def named(args):
+    """Plain names of the colors a command line asked for."""
+    names = [word for word, value in (("background", args.bg), ("text", args.fg), ("cursor", args.cursor)) if value]
+    names += [f"slot {item.partition('=')[0]}" for item in args.ansi or []]
+    return names + [item.partition("=")[0] for item in args.role or []]
+
+
+def outdated(tty):
+    """True when the look on file was applied before this pane existed. Terminal device
+    names are reused, so a new pane can inherit the file of one that was closed."""
+    try:
+        saved = pane_file(tty).stat().st_mtime
+    except OSError:
+        return False
+    out = subprocess.run(["/bin/ps", "-o", "lstart=", "-t", tty[len("/dev/"):]], capture_output=True, text=True,
+                         env={**os.environ, "LC_ALL": "C"}).stdout
+    starts = []
+    for line in out.splitlines():
+        try:
+            starts.append(time.mktime(time.strptime(line.strip(), "%a %b %d %H:%M:%S %Y")))
+        except ValueError:
+            pass
+    return bool(starts) and min(starts) > saved + 1
+
+
+def claude_theme_name():
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    try:
+        return json.loads((home / "settings.json").read_text()).get("theme") or "default"
+    except (OSError, ValueError, AttributeError):
+        return "default"
+
+
+def info(tty, how, colorful):
+    """What this pane is wearing, and what in it follows the look."""
+    agent = foreground_agent(tty)
+    look = None if outdated(tty) else recall(tty)
+    rows = [("Pane", f"{tty}  ({how})"),
+            ("Agent", {"claude": "Claude Code", "codex": "Codex"}.get(agent, "none in the foreground"))]
+    if look:
+        kind = look.get("version") or ("your preset" if look.get("kind") == "preset" else "as published")
+        rows.append(("Look", f"{look.get('label') or 'custom colors'} ({kind})"))
+        if look.get("changed"):
+            rows.append(("Changed", ", ".join(look["changed"]) + "  (asked for on top of the look)"))
+        shades = [(word, look.get(key)) for word, key in
+                  (("background", "background"), ("text", "foreground"), ("cursor", "cursor"))]
+        rows.append(("Colors", "   ".join(f"{word} {shade}" + (f" {swatch(shade)}" if colorful else "")
+                                          for word, shade in shades if shade)))
+    else:
+        rows.append(("Look", "none applied here: the colors from your Ghostty config, plus anything changed with `set`"))
+    if agent == "claude":
+        theme = claude_theme_name()
+        rows.append(("Claude theme", "Pane colors: Claude Code's own colors follow the look" if theme in ("custom:pane", "custom:pane-colors:pane") else
+                     f"{theme}: only background, text and cursor follow the look (choose Pane colors in /theme for the rest)"))
+    elif agent == "codex":
+        rows.append(("Codex", "takes background, text and ANSI slots 1-6 from the look; its panels are mixed from the first two"))
+    rows.append(("Next", "pane-colors apply <look>  |  pane-colors set --bg/--fg/--role …  |  pane-colors reset"))
+    print(f"pane-colors {VERSION}")
+    for name, value in rows:
+        print(f"  {name:13}{value}")
+
+
+def forget(tty):
+    try:
+        pane_file(tty).unlink()
+    except OSError:
+        pass
+
+
+def put_on(tty, how, look, name):
+    """Send a whole look to the pane and note it."""
+    send(tty, RESET + payload(look))
+    nudge(tty, is_light(look))
+    remember(tty, look)
+    record(tty, name, how)
+
+
+# ------------------------------------------------------------------ review
+#
+# Signing looks off one at a time, in a real pane. `review next` puts on the next look
+# nobody has judged; `review approve` saves what the pane is wearing, including anything
+# changed with `set` since, as that look's tuned preset.
+
+SIGNOFF = (ROOT / "gallery" if AUTHOR else CONFIG / "pane-colors") / "signoff.json"
+SIGNOFF_CODEX = SIGNOFF.with_name("signoff-codex.json")
+
+
+def saved_preset(slug):
+    """The preset on file for a look: yours if you have approved it, else the shipped one."""
+    for folder in (SAVE_DIR, TUNED_DIR):
+        try:
+            return json.loads((folder / f"{slug}.json").read_text())
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def signoff(codex=False):
+    try:
+        return json.loads((SIGNOFF_CODEX if codex else SIGNOFF).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def shortlist():
+    """Display names of the looks under review, in order."""
+    known = catalog()
+    try:
+        wanted = json.loads((ROOT / "gallery" / "popular.json").read_text())
+    except (OSError, ValueError):
+        wanted = []
+    judged = signoff()                       # once a pass exists, the list is the looks it judged
+    names = [known[squash(n)][0] for n in wanted
+             if squash(n) in known and (known[squash(n)][0] in judged if judged else known[squash(n)][1] == "tuned")]
+    return names or sorted(d for d, kind, _p in set(known.values()) if kind == "tuned")
+
+
+def tally(done, names):
+    counts = {v: sum(1 for n in names if done.get(n, {}).get("verdict") == v) for v in ("approved", "rejected")}
+    left = [n for n in names if n not in done]
+    return f"{counts['approved']} approved, {counts['rejected']} rejected, {len(left)} left of {len(names)}", left
+
+
+def describe(look):
+    """The colors a reviewer talks about, for choosing a change."""
+    names = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+    lines = [f"  background {look['background']}   text {look['foreground']}   cursor {look.get('cursor')}"]
+    for base in (0, 8):
+        lines.append("  " + "  ".join(f"{base + i} {names[i]} {look['palette'].get(base + i)}" for i in range(8)))
+    claude = look.get("claude") or {}
+    shown = ("claude", "inactive", "subtle", "promptBorder", "userMessageBackground", "suggestion",
+             "success", "error", "warning", "diffAdded", "diffRemoved")
+    lines.append("  Claude Code: " + "  ".join(f"{t} {claude[t]}" for t in shown if t in claude))
+    return "\n".join(lines)
+
+
+def judge(look, step, note="", choices=None, codex=False):
+    """Record a verdict on the look as given. An approved look becomes its own tuned preset;
+    approved for Codex, its colors become that preset's Codex version."""
+    label, done = look["label"], signoff(codex)
+    entry = {"verdict": "approved" if step == "approve" else "rejected", "note": note, "time": int(time.time())}
+    if choices:
+        entry["choices"] = choices
+    if step == "approve":
+        slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+        path, on_file = SAVE_DIR / f"{slug}.json", saved_preset(slug)
+        shown = {"background": look["background"], "foreground": look["foreground"], "cursor": look.get("cursor"),
+                 "ansi": [look["palette"][i] for i in range(16)]}
+        SAVE_DIR.mkdir(parents=True, exist_ok=True)
+        if not codex:
+            preset = {"label": label, "tuned_from": label, "approved": True, **shown, "claude": look.get("claude") or {}}
+            if on_file and on_file.get("codex"):  # a Codex version made earlier stays with the look
+                preset["codex"] = on_file["codex"]
+        else:
+            preset = on_file
+            if not preset:                        # nobody has tuned this look for Claude Code: keep it as it applies today
+                plain = load(label)
+                preset = {"label": label, "tuned_from": label, "background": plain["background"],
+                          "foreground": plain["foreground"], "cursor": plain.get("cursor"),
+                          "ansi": [plain["palette"][i] for i in range(16)]}
+            preset["codex"] = shown
+        path.write_text(json.dumps(preset, indent=2) + "\n")
+    done[label] = entry
+    SIGNOFF.parent.mkdir(parents=True, exist_ok=True)
+    (SIGNOFF_CODEX if codex else SIGNOFF).write_text(json.dumps(done, indent=2, sort_keys=True) + "\n")
+    return done
+
+
+def review(args, tty, how):
+    names, done = shortlist(), signoff()
+    step = args.step
+    if step in ("approve", "reject"):
+        look = recall(tty)
+        if not look or not look.get("label"):
+            raise Fail("this pane is not wearing a look to judge. Run `pane-colors review next` first.")
+        label = look["label"]
+        done = judge(look, step, " ".join(args.note))
+        entry = done[label]
+        summary, left = tally(done, names)
+        saved = "saved as its tuned preset, exactly as the pane shows it now" if step == "approve" else "it will not be recommended"
+        print(f"pane-colors: {label} {entry['verdict']} ({saved}). {summary}."
+              + (" Next: `pane-colors review next`." if left else " The shortlist is done."))
+        return
+    if step == "next":
+        summary, left = tally(done, names)
+        wearing = (recall(tty) or {}).get("label")
+        left = [n for n in left if n != wearing] or left
+        if not left:
+            print(f"pane-colors: nothing left to review. {summary}.")
+            return
+        look = with_roles(load(left[0]))
+        put_on(tty, how, look, f"review {look['label']}")
+        print(f"pane-colors: now showing {look['label']} for review on {tty}. {summary}.")
+        print(describe(look))
+        print("Ask the user to approve, reject, or say what to change. Change with `pane-colors set` "
+              "(--bg, --fg, --ansi N=…, --role TOKEN=…), then `pane-colors review approve` or "
+              "`pane-colors review reject <why>`.")
+        return
+    # status
+    summary, left = tally(done, names)
+    look = recall(tty)
+    print(f"pane-colors review: {summary}.")
+    if look and look.get("label"):
+        verdict = done.get(look["label"], {}).get("verdict", "not judged yet")
+        print(f"This pane is wearing {look['label']} ({verdict}).")
+        if look.get("background") and look.get("foreground"):
+            print(describe(look))
+    for name in names:
+        entry = done.get(name)
+        if entry:
+            print(f"  {entry['verdict']:9} {name}" + (f"  ({entry['note']})" if entry.get("note") else ""))
+
+
+# -------------------------------------------------------------------- tune
+#
+# `pane-colors tune` is for a person at the keyboard. It replays a captured Claude Code
+# screen in this pane, drawn through the same palette slots Claude Code uses under the
+# Pane colors theme, and lets the arrow keys step one element at a time through colors
+# made from the look itself. What is on screen is what gets saved.
+
+BLACK, WHITE = [0, 0, 0], [255, 255, 255]
+
+
+def look_hues(look):
+    slot = lambda n: rgb(look["palette"].get(n) or look["foreground"])
+    return [("blue", slot(4)), ("magenta", slot(5)), ("cyan", slot(6)),
+            ("green", slot(2)), ("yellow", slot(3)), ("red", slot(1))]
+
+
+def _pair(look):
+    return rgb(look["background"]), rgb(look["foreground"])
+
+
+def _away(look):
+    """The end of the scale the background already leans to: black on a dark look."""
+    return WHITE if is_light(look) else BLACK
+
+
+def _block_colors(look):
+    return [("neutral", _pair(look)[1])] + look_hues(look) + [("sunken", _away(look))]
+
+
+def _block_value(look, name, hue, level):
+    return mix(hue, _pair(look)[0], level)
+
+
+def _block_spread(look, value):
+    return {"userMessageBackground": value, "userMessageBackgroundHover": mix(_pair(look)[1], value, 0.05)}
+
+
+def _gray_colors(look):
+    return [("neutral", _pair(look)[1])] + look_hues(look)
+
+
+def _gray_value(look, name, hue, level):
+    bg, fg = _pair(look)
+    base = mix(fg, bg, level)
+    return base if name == "neutral" else mix(hue, base, 0.35)
+
+
+def _gray_spread(look, value):
+    return {"inactive": value, "inactiveShimmer": mix(_pair(look)[1], value, 0.5)}
+
+
+def _border_spread(look, value):
+    return {"promptBorder": value, "promptBorderShimmer": mix(_pair(look)[1], value, 0.4)}
+
+
+def _accent_colors(look):
+    bg, fg = _pair(look)
+    red, yellow = rgb(look["palette"].get(1) or look["foreground"]), rgb(look["palette"].get(3) or look["foreground"])
+    hues = look_hues(look)
+    return [hues[-1]] + hues[:-1] + [("orange", readable(mix(red, yellow, 0.5), bg, fg, 4.5)), ("text", fg)]
+
+
+def _accent_value(look, name, hue, level):
+    bg, fg = _pair(look)
+    return mix(fg, hue, level) if level >= 0 else mix(bg, hue, -level)
+
+
+def _accent_spread(look, value):
+    return {"claude": value, "briefLabelClaude": value, "claudeShimmer": mix(_pair(look)[1], value, 0.3)}
+
+
+def _diff_spread(look, level):
+    bg = _pair(look)[0]
+    green, red = rgb(look["palette"].get(2) or "#00aa00"), rgb(look["palette"].get(1) or "#aa0000")
+    out = {"diffAdded": mix(green, bg, level), "diffRemoved": mix(red, bg, level),
+           "diffAddedWord": word_fill(green, bg), "diffRemovedWord": word_fill(red, bg)}
+    out["diffAddedDimmed"], out["diffRemovedDimmed"] = out["diffAdded"], out["diffRemoved"]
+    return out
+
+
+def _word_spread(look, level):
+    bg = _pair(look)[0]
+    green, red = rgb(look["palette"].get(2) or "#00aa00"), rgb(look["palette"].get(1) or "#aa0000")
+    return {"diffAddedWord": mix(green, bg, level), "diffRemovedWord": mix(red, bg, level)}
+
+
+def _ground_value(look, name, hue, level):
+    bg, fg = _pair(look)
+    return mix(fg, bg, level) if level >= 0 else mix(_away(look), bg, -level)
+
+
+def _text_value(look, name, hue, level):
+    bg, fg = _pair(look)
+    far = BLACK if is_light(look) else WHITE
+    return mix(bg, fg, level) if level >= 0 else mix(far, fg, -level)
+
+
+_ONE = lambda look: [("", None)]
+_PERCENT = lambda level: f"{round(level * 100)}%"
+_SIGNED = lambda level: "as is" if not level else f"{'+' if level > 0 else '−'}{round(abs(level) * 100)}%"
+
+# name, what it is, the token whose color the row shows, colors to step through with ←→,
+# strengths to step through with -/+, where the look's own rule sits on that scale.
+ELEMENTS = [
+    dict(name="prompt block", what="the bar behind a message you sent", token="userMessageBackground",
+         colors=_block_colors, levels=[0.04, 0.07, 0.10, 0.14, 0.18, 0.23, 0.28, 0.35], start=2,
+         value=_block_value, spread=_block_spread, show=_PERCENT, against="text"),
+    dict(name="gray text", what="version line, hints, notes under tool calls", token="inactive",
+         colors=_gray_colors, levels=[0.40, 0.50, 0.62, 0.72, 0.82, 0.90], start=4,
+         value=_gray_value, spread=_gray_spread, show=_PERCENT, against="pane"),
+    dict(name="input border", what="the lines above and below where you type", token="promptBorder",
+         colors=_gray_colors, levels=[0.20, 0.30, 0.45, 0.60, 0.80, 0.90], start=4,
+         value=_block_value, spread=_border_spread, show=_PERCENT, against="pane"),
+    dict(name="accent", what="the spinner and its text while Claude works", token="claude",
+         colors=_accent_colors, levels=[-0.30, -0.15, 0, 0.15, 0.30], start=2,
+         value=_accent_value, spread=_accent_spread, show=_SIGNED, against="pane"),
+    dict(name="mascot", what="the Claude figure at the top of a session", token="clawd_body",
+         colors=_accent_colors, levels=[-0.30, -0.15, 0, 0.15, 0.30], start=2,
+         value=_accent_value, spread=lambda look, value: {"clawd_body": value}, show=_SIGNED, against="pane"),
+    dict(name="diffs", what="how strong the green and red behind changed lines are", token="diffAdded",
+         colors=_ONE, levels=[0.08, 0.12, 0.16, 0.20, 0.26, 0.32, 0.40, 0.50], start=5,
+         value=lambda look, name, hue, level: level, spread=_diff_spread, show=_PERCENT, against=None, hex=False),
+    dict(name="changed words", what="the stronger fill behind the exact words that changed in a diff line", token="diffAddedWord",
+         colors=_ONE, levels=[0.30, 0.40, 0.50, 0.60, 0.65, 0.70, 0.80], start=4,
+         value=lambda look, name, hue, level: level, spread=lambda look, level: _word_spread(look, level),
+         show=_PERCENT, against=None, hex=False),
+    dict(name="background", what="the pane itself: − deeper, + toward the text color", token="background",
+         colors=_ONE, levels=[-0.50, -0.30, -0.15, 0, 0.04, 0.08, 0.12], start=3,
+         value=_ground_value, show=_SIGNED, against=None, own=True),
+    dict(name="text", what="body text: − stronger, + softer", token="foreground",
+         colors=_ONE, levels=[-0.30, -0.15, 0, 0.10, 0.20, 0.30], start=2,
+         value=_text_value, show=_SIGNED, against=None, own=True),
+]
+
+
+def _code_colors(n):
+    return lambda look: ([("its own", rgb(look["palette"].get(n) or look["foreground"])), ("text", _pair(look)[1])]
+                         + look_hues(look) + [("gray", rgb(roles(look)["inactive"]))])
+
+
+# Code is drawn in the 16 ANSI slots. Which slot colors what was read off a Python sample;
+# other languages reuse the same slots for their own kinds of word.
+for _name, _slot, _what in (
+    ("code text", 7, "plain code: names, operators, punctuation"),
+    ("strings", 10, "strings in changed lines, and the + marks beside added lines"),
+    ("inline code", 12, "inline code and links in a reply, and import words"),
+    ("def word", 14, "words that open a definition, such as def"),
+    ("return word", 13, "flow words such as return"),
+    ("function names", 11, "the name being defined"),
+    ("built-ins", 6, "built-in calls such as print"),
+    ("comments", 2, "comments in code"),
+    ("block strings", 1, "strings inside a code block in a reply"),
+    ("removed marks", 9, "the - marks beside removed lines"),
+):
+    ELEMENTS.append(dict(name=_name, what=_what, token=None, slot=_slot, page=1, colors=_code_colors(_slot),
+                         levels=[-0.45, -0.30, -0.15, 0, 0.15, 0.30, 0.45], start=3,
+                         value=_accent_value, show=_SIGNED, against="pane"))
+
+
+# ----- Codex
+#
+# Codex has no theme to point at slots. It draws from the pane's background and text color
+# and from ANSI slots 1-6, and mixes its panels from the first two with fixed arithmetic
+# (codex-rs/tui/src/style.rs, diff_render.rs). The captures hold the shades it made for one
+# pair of colors; CODEX_SHADES redoes the arithmetic for any pair, so the sample screen shows
+# the panels Codex would draw. Its accent, notice and diff fills are its own fixed colors.
+
+def codex_light(bg):
+    return 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2] > 128
+
+
+def codex_ensure(shade, bg, bar):
+    toward, out, share = (BLACK if codex_light(bg) else WHITE), shade, 0.0
+    while ratio(out, bg) < bar and share < 1:
+        share += 0.01
+        out = mix(toward, shade, share)
+    return out
+
+
+def codex_tint(bg, dark, light):
+    return mix(BLACK, bg, light) if codex_light(bg) else mix(WHITE, bg, dark)
+
+
+CODEX_SHADES = {
+    "#41454c": lambda bg, fg: codex_tint(bg, 0.12, 0.04),                    # the input box
+    "#4a4d54": lambda bg, fg: codex_tint(bg, 0.16, 0.02),                    # a sent prompt
+    "#a9aaad": lambda bg, fg: codex_ensure(mix(fg, bg, 0.6), bg, 4.5),       # secondary text
+    "#ffffff": lambda bg, fg: codex_ensure(fg, bg, 4.5),
+    "#ececed": lambda bg, fg: mix(fg, bg, 0.91),
+    "#939599": lambda bg, fg: mix(fg, bg, 0.5),
+    "#63a8f8": lambda bg, fg: [28, 100, 200] if codex_light(bg) else [99, 168, 248],   # accent
+    "#c4a767": lambda bg, fg: [139, 98, 20] if codex_light(bg) else [196, 167, 103],   # notice
+    "#213a2b": lambda bg, fg: [218, 251, 225] if codex_light(bg) else [33, 58, 43],    # added line
+    "#4a221d": lambda bg, fg: [255, 235, 233] if codex_light(bg) else [74, 34, 29],    # removed line
+}
+_FOLLOWS = "Codex mixes this from the background and text colors: move those to move it"
+
+
+def _codex_shade(key):
+    return lambda look: to_hex(CODEX_SHADES[key](*_pair(look)))
+
+
+CODEX_ELEMENTS = [dict(el) for el in ELEMENTS if el.get("own")] + [
+    dict(name="input box", what=_FOLLOWS, token=None, fixed=_codex_shade("#41454c"), against="text"),
+    dict(name="sent prompt", what=_FOLLOWS, token=None, fixed=_codex_shade("#4a4d54"), against="text"),
+    dict(name="secondary text", what=_FOLLOWS, token=None, fixed=_codex_shade("#a9aaad"), against="pane"),
+]
+for _name, _slot, _what in (
+    ("added, strings", 2, "the + marks, strings, inline code, and the folder in the status line"),
+    ("removed", 1, "the - marks beside removed lines, and failures"),
+    ("keywords", 5, "words such as def and return, and operators"),
+    ("function names", 4, "the name being defined"),
+    ("variables", 6, "parameter names in code, and the thread title in the status line"),
+    ("model name", 3, "the model in the status line, and warnings"),
+):
+    CODEX_ELEMENTS.append(dict(name=_name, what=_what, token=None, slot=_slot, colors=_code_colors(_slot),
+                               levels=[-0.45, -0.30, -0.15, 0, 0.15, 0.30, 0.45], start=3,
+                               value=_accent_value, show=_SIGNED, against="pane"))
+
+
+def compose_codex(base, choices):
+    """The look as Codex gets it, with the chosen elements laid over it."""
+    import copy
+    look = copy.deepcopy(base)
+    for el in CODEX_ELEMENTS:
+        if el.get("own") and choices.get(el["name"]):
+            look[el["token"]] = to_hex(element_value(el, look, choices[el["name"]]))
+    slots = {el["slot"]: to_hex(element_value(el, look, choices[el["name"]]))
+             for el in CODEX_ELEMENTS if el.get("slot") is not None and choices.get(el["name"])}
+    look["palette"].update(slots)
+    return look
+
+
+def codex_scene():
+    """Groups of rows from captured Codex screens. Slot markers become the slots again; the
+    shades Codex computes become placeholders that dress() fills in for the look at hand."""
+    def read(name):
+        try:
+            text = (CAPTURES / f"{name}.vt").read_text(encoding="utf-8")
+        except OSError:
+            return [], []
+        text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+
+        def swap(m):
+            layer, (r, g, b) = m.group(1), (int(v) for v in m.group(2, 3, 4))
+            if (r, g) == (1, 3):
+                return f"\x1b[{layer}8;5;{b - 100}m"
+            shade = "#%02x%02x%02x" % (r, g, b)
+            return f"\x00{layer}{shade}\x00" if shade in CODEX_SHADES else m.group(0)
+
+        rows = re.sub(r"\x1b\[([34])8;2;(\d+);(\d+);(\d+)m", swap, text).split("\n")
+        plain = [re.sub(r"\x00.{8}\x00|\x1b\[([0-9;]*)([A-Za-z])",
+                        lambda m: " " * int(m.group(1) or 1) if m.group(2) == "C" else "", r) for r in rows]
+        return rows, plain
+
+    rows, plain = read("codex-dark-working")
+    done_rows, done_plain = read("codex-dark")
+    if not rows:
+        return []
+
+    def at(test, texts=None, start=0):
+        texts = plain if texts is None else texts
+        return next((i for i in range(start or 0, len(texts)) if test(texts[i])), None)
+
+    def run(first, source=None, texts=None):
+        source, texts = (rows if source is None else source), (plain if texts is None else texts)
+        if first is None:
+            return []
+        count = next((n for n in range(len(source) - first) if not texts[first + n].strip()), len(source) - first)
+        return source[first:first + count]
+
+    head = at(lambda t: "OpenAI Codex" in t)
+    prompt = at(lambda t: t.startswith("› Do these"))
+    added = at(lambda t: t.startswith("• Added"))
+    edited = at(lambda t: t.startswith("• Edited"))
+    working = at(lambda t: t.startswith("• Working"))
+    ask = max((i for i, t in enumerate(plain) if t.startswith("› Ask Codex")), default=None)
+    bullets = at(lambda t: t.startswith("  • "), done_plain)
+    code = at(lambda t: t.startswith("  def greet"), done_plain)
+    groups = [
+        ("header", rows[head:head + 2] if head is not None else []),
+        ("prompt", [rows[prompt - 1], rows[prompt], rows[prompt + 1], rows[prompt - 1]] if prompt else []),
+        ("added", run(added)),
+        ("edited", run(edited)),
+        ("reply", run(bullets, done_rows, done_plain)),
+        ("code", run(code, done_rows, done_plain)),
+        ("working", rows[working:working + 1] if working is not None else []),
+        ("input", rows[ask - 1:ask + 4] if ask else []),
+    ]
+    return [(key, group) for key, group in groups if group]
+
+
+CODEX_KEEP = (("prompt", "input", "added", "edited", "reply", "code", "working", "header"),)
+
+
+def dress(rows, look):
+    """Fill the placeholders codex_scene() left with the shades Codex would compute."""
+    bg, fg = _pair(look)
+
+    def fill(m):
+        r, g, b = (max(0, min(255, round(v))) for v in CODEX_SHADES[m.group(2)](bg, fg))
+        return f"\x1b[{m.group(1)}8;2;{r};{g};{b}m"
+
+    return [re.sub("\x00([34])(#[0-9a-f]{6})\x00", fill, row) for row in rows]
+
+
+def element_value(el, look, choice):
+    if choice.get("hex"):
+        return rgb(choice["hex"])
+    colors = el["colors"](look)
+    name, hue = next((c for c in colors if c[0] == choice.get("color")), colors[0])
+    return el["value"](look, name, hue, choice.get("level", el["levels"][el["start"]]))
+
+
+def compose(base, choices):
+    """The base look with the chosen elements laid over it, ready to send."""
+    import copy
+    look = copy.deepcopy(base)
+    moved = False
+    for el in ELEMENTS:                      # the pane's own two colors first: the rest mix from them
+        if el.get("own") and choices.get(el["name"]):
+            look[el["token"]] = to_hex(element_value(el, look, choices[el["name"]]))
+            moved = True
+    if moved:
+        look.pop("claude", None)             # colors fixed for the old pair no longer fit
+    chosen, slots = {}, {}
+    for el in ELEMENTS:
+        if el.get("own") or not choices.get(el["name"]):
+            continue
+        value = element_value(el, look, choices[el["name"]])
+        if el.get("slot") is not None:
+            slots[el["slot"]] = to_hex(value)
+        else:
+            chosen.update({token: to_hex(shade) for token, shade in el["spread"](look, value).items()})
+    look = with_roles(look, chosen)
+    look["palette"].update(slots)            # last, so everything above mixed from the look's own slots
+    return look
+
+
+def hue_name(values):
+    """A plain word for a color, since a theme's "blue" slot is not always blue."""
+    import colorsys
+    h, s, v = colorsys.rgb_to_hsv(*[x / 255 for x in values])
+    if s < 0.12:
+        return "gray"
+    for limit, word in ((18, "red"), (45, "orange"), (70, "yellow"), (165, "green"), (200, "cyan"),
+                        (255, "blue"), (290, "purple"), (335, "pink"), (361, "red")):
+        if h * 360 < limit:
+            return word
+
+
+def describe_choice(el, choice, look):
+    if not choice:
+        return "as the look has it"
+    if choice.get("hex"):
+        return f"your color {choice['hex']}"
+    level = el["show"](choice.get("level", el["levels"][el["start"]]))
+    name = choice.get("color")
+    if not name:
+        return level
+    hue = dict(el["colors"](look)).get(name)
+    seen = hue_name(hue) if hue and name in ("blue", "magenta", "cyan", "green", "yellow", "red") else name
+    same = seen == name or (name, seen) in (("magenta", "purple"), ("magenta", "pink"))
+    return f"{name} · {level}" if same else f"{seen} ({name} slot) · {level}"
+
+
+def scene():
+    """Groups of rows from a captured Claude Code screen: [(priority, rows)] in screen order.
+    The capture marks each slot with its own color; here those become the slots again."""
+    try:
+        text = (CAPTURES / "claude-pane.vt").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    text = re.sub(r"\x1b\[([34])8;2;1;4;(\d+)m", lambda m: f"\x1b[{m.group(1)}8;5;{m.group(2)}m", text)
+    rows = text.split("\n")
+    gap = lambda m: " " * int(m.group(1) or 1) if m.group(2) == "C" else ""
+    plain = [re.sub(r"\x1b\[([0-9;]*)([A-Za-z])", lambda m: gap(m) if m.group(2) == "C" else "", r) for r in rows]
+
+    def at(test, start=0):
+        return next((i for i in range(start or 0, len(rows)) if test(plain[i])), None)
+
+    def run(first, count=None):
+        if first is None:
+            return []
+        if count is None:                    # to the next blank row
+            count = next((n for n in range(len(rows) - first) if not plain[first + n].strip()), len(rows) - first)
+        return rows[first:first + count]
+
+    banner = at(lambda t: "▐" in t and "███" in t)
+    prompt = at(lambda t: t.startswith("❯ "), banner)
+    tool = at(lambda t: "⏺ Bash(" in t)
+    allowed = at(lambda t: "Allowed by" in t, tool)
+    edits = at(lambda t: "⏺ Write(" in t)
+    if edits is None:
+        edits = at(lambda t: "⏺ Update(" in t)
+    bullets = at(lambda t: t.startswith("  - "))
+    code = at(lambda t: "from demo import" in t)
+    rules = [i for i, t in enumerate(plain) if t.startswith("───")]
+    working = ["\x1b[38;5;173m✻ Working…\x1b[0m\x1b[38;5;246m (12s · ↓ 240 tokens · esc to interrupt)\x1b[0m"]
+    groups = [
+        ("banner", run(banner, 3)),
+        ("prompt", run(prompt, 2)),
+        ("tool", run(tool, 2) + (run(allowed, 1) if tool is not None else [])),
+        ("diff", run(edits)),
+        ("reply", run(bullets, 3)),
+        ("code", run(code, 3)),
+        ("working", working),
+        ("input", rows[rules[-2]:rules[-1] + 2] if len(rules) >= 2 else []),
+    ]
+    return [(key, group) for key, group in groups if group]
+
+
+# What to keep on a short pane, most important first, per page of the panel.
+KEEP = (("prompt", "input", "diff", "banner", "tool", "reply", "code", "working"),
+        ("code", "diff", "reply", "prompt", "input", "banner", "tool", "working"))
+
+
+def fit(groups, room, order):
+    """The groups that fit in `room` rows, most important first, with a blank row between."""
+    kept, used = set(), 0
+    for key in order:
+        group = dict(groups).get(key)
+        if not group:
+            continue
+        need = len(group) + (1 if kept else 0)
+        if used + need <= room:
+            kept.add(key)
+            used += need
+    out = []
+    for key, group in groups:
+        if key in kept:
+            out += ([""] if out else []) + group
+    return out
+
+
+def tune(args, tty):
+    import select
+    import shutil
+    import termios
+    import tty as raw
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Fail("`pane-colors tune` needs the keyboard: run it yourself in a terminal pane, not through an agent.")
+    known = catalog()
+    names = [find(name, known)[0] for name in args.looks] or shortlist()
+    if not names:
+        raise Fail("no looks to go through")
+    mirrors = []
+    for other in args.mirror or []:
+        if not TTY.fullmatch(other):
+            raise Fail(f"--mirror takes a terminal device such as /dev/ttys005, got {other!r}")
+        mirrors.append(other)
+
+    codex = bool(args.codex)
+    elements = CODEX_ELEMENTS if codex else ELEMENTS
+    build = compose_codex if codex else compose
+    keep = CODEX_KEEP if codex else KEEP
+    titles = ("Codex",) if codex else ("Interface", "Code")
+    done = signoff(codex)
+    groups = codex_scene() if codex else scene()
+    state = {"at": next((i for i, n in enumerate(names) if n not in done), 0), "el": 0,
+             "choices": {}, "sticky": {}, "base": None, "compare": False, "note": ""}
+    out = sys.stdout
+    fd = sys.stdin.fileno()
+
+    def enter(index, fresh=True):
+        state["at"] = index % len(names)
+        name = names[state["at"]]
+        if codex:      # what Codex gets today: the look, or its Codex version; --fresh drops that version
+            state["base"] = load(name) if args.fresh else for_codex(load(name))
+        else:          # --fresh: the theme as published plus the house rules, as if nobody had judged it
+            state["base"] = house(load(name, original=True)) if args.fresh else load(name)
+        # A look already judged comes back with the choices it was saved with; a new one starts
+        # from the choices made so far, so a recipe that works carries from look to look.
+        if name in done and not args.fresh:  # its pane colors are baked into the preset; the rest can be stepped on
+            own = {el["name"] for el in elements if el.get("own")}
+            state["choices"] = {k: dict(v) for k, v in (done[name].get("choices") or {}).items() if k not in own}
+        else:
+            state["choices"] = {k: dict(v) for k, v in state["sticky"].items()}
+        state["compare"] = False
+        paint(first=True)
+
+    def current():
+        return build(state["base"], {} if state["compare"] else state["choices"])
+
+    def paint(first=False):
+        look = current()
+        data = (RESET if first else "") + payload(look)
+        out.write(data)
+        for other in mirrors:
+            try:
+                send(other, data)
+                if first:
+                    nudge(other, is_light(look))
+            except Fail as error:
+                state["note"] = str(error)
+        draw(look)
+
+    def draw(look):
+        cols, lines = shutil.get_terminal_size((80, 40))
+        name = names[state["at"]]
+        verdict = done.get(name, {}).get("verdict", "not judged yet")
+        summary, _left = tally(done, names)
+        gray, plain_, bold = "\x1b[38;5;246m", "\x1b[0m", "\x1b[1m"
+        top = [f" {bold}{name}{plain_}{gray}{'   in Codex' if codex else ''}   look {state['at'] + 1} of {len(names)} · {verdict} · {summary}"
+               + ("   SHOWING THE LOOK BEFORE YOUR CHANGES" if state["compare"] else "") + plain_, ""]
+        page = elements[state["el"]].get("page", 0)
+        other = f"   ·   Tab shows the {titles[1 - page].lower()} colors" if len(titles) > 1 else ""
+        panel = ["", f" {gray}{titles[page]} colors{other}{plain_}"]
+        bg, fg = _pair(look)
+        for i, el in enumerate(elements):
+            if el.get("page", 0) != page:
+                continue
+            shade = (look[el["token"]] if el.get("own") else el["fixed"](look) if el.get("fixed") else
+                     look["palette"][el["slot"]] if el.get("slot") is not None else look["claude"][el["token"]])
+            r, g, b = rgb(shade)
+            info = ""
+            if el["against"] == "text":
+                info = f"text on it {ratio(fg, rgb(shade)):.1f}:1"
+            elif el["against"] == "pane":
+                info = f"on the pane {ratio(rgb(shade), bg):.1f}:1"
+            if el["against"] and ratio(fg if el["against"] == "text" else bg, rgb(shade)) < (4.5 if el["token"] in ("userMessageBackground", "inactive") else 2.5):
+                info += "  hard to read"
+            mark = f"{bold} ▸ " if i == state["el"] else "   "
+            recipe = ("follows background and text" if el.get("fixed") else
+                      describe_choice(el, None if state["compare"] else state["choices"].get(el["name"]), state["base"]))
+            panel.append(f"{mark}{el['name']:15}{plain_} {recipe:26} \x1b[48;2;{r};{g};{b}m      {plain_} {shade}  {gray}{info}{plain_}")
+        el = elements[state["el"]]
+        panel += ["", f" {gray}{el['name']}: {el['what']}{plain_}",
+                  f" {gray}↑↓ element  ←→ color  - + strength  r undo this one  # own hex  space before/after"
+                  + ("  Tab other page" if len(titles) > 1 else "") + plain_,
+                  f" {gray}a approve  x reject  n next look  p previous  q quit{plain_}",
+                  f" {state['note']}"]
+        body = fit(groups, max(0, lines - len(top) - len(panel)), keep[page])
+        if codex:
+            body = dress(body, look)
+        frame = top + body + panel
+        out.write("\x1b[H" + "".join(f"\x1b[0m\x1b[2K{row}\x1b[0m\r\n" for row in frame[:lines - 1]) + "\x1b[0m\x1b[J")
+        out.flush()
+
+    def key():
+        while True:
+            if not select.select([fd], [], [], 0.5)[0]:
+                size = shutil.get_terminal_size((80, 40))
+                if size != state.get("size"):
+                    state["size"] = size
+                    draw(current())
+                continue
+            ch = os.read(fd, 1)
+            if ch != b"\x1b":
+                return ch.decode("utf-8", "ignore")
+            if select.select([fd], [], [], 0.05)[0]:
+                return {b"[A": "up", b"[B": "down", b"[C": "right", b"[D": "left",
+                        b"OA": "up", b"OB": "down", b"OC": "right", b"OD": "left"}.get(os.read(fd, 2), "")
+            return "esc"
+
+    def ask(question):
+        """One typed line on the bottom row; Esc gives None."""
+        typed = ""
+        while True:
+            state["note"] = f"{question} {typed}▏"
+            draw(current())
+            ch = key()
+            if ch in ("\r", "\n"):
+                state["note"] = ""
+                return typed.strip()
+            if ch == "esc":
+                state["note"] = ""
+                return None
+            if ch in ("\x7f", "\b"):
+                typed = typed[:-1]
+            elif len(ch) == 1 and ch.isprintable():
+                typed += ch
+
+    def step(axis, by):
+        el = elements[state["el"]]
+        if el.get("fixed"):
+            state["note"] = f"The {el['name']} has no color of its own in Codex. " + _FOLLOWS + "."
+            return
+        colors, levels = [c[0] for c in el["colors"](state["base"])], el["levels"]
+        choice = state["choices"].get(el["name"]) or {}
+        if choice.get("hex"):
+            choice = {}
+        color = colors.index(choice["color"]) if choice.get("color") in colors else 0
+        level = levels.index(choice["level"]) if choice.get("level") in levels else el["start"]
+        if axis == "color":
+            if len(colors) < 2:
+                state["note"] = f"{el['name']} has one color here; use - and + for its strength."
+                return
+            color = (color + by) % len(colors)
+        else:
+            level = max(0, min(len(levels) - 1, level + by))
+        choice = {"level": levels[level]}
+        if colors[color]:
+            choice["color"] = colors[color]
+        state["choices"][el["name"]] = choice
+        if not el.get("own"):
+            state["sticky"][el["name"]] = dict(choice)
+
+    def after_verdict():
+        left = [i for i, n in enumerate(names) if n not in done]
+        later = [i for i in left if i > state["at"]] or left
+        if later:
+            enter(later[0])
+        else:
+            state["note"] += " Every look on the list has a verdict."
+            paint()
+
+    saved = termios.tcgetattr(fd)
+    out.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
+    try:
+        raw.setcbreak(fd)
+        state["size"] = shutil.get_terminal_size((80, 40))
+        enter(state["at"])
+        while True:
+            ch = key()
+            state["note"] = ""
+            state["compare"] = False
+            el = elements[state["el"]]
+            if ch in ("q", "\x03", "\x04"):
+                break
+            elif ch in ("up", "k", "down", "j"):
+                page = [i for i, e in enumerate(elements) if e.get("page", 0) == el.get("page", 0)]
+                state["el"] = page[(page.index(state["el"]) + (-1 if ch in ("up", "k") else 1)) % len(page)]
+            elif ch == "\t":
+                state["el"] = next((i for i, e in enumerate(elements) if e.get("page", 0) != el.get("page", 0)), state["el"])
+            elif ch in ("left", "h"):
+                step("color", -1)
+            elif ch in ("right", "l"):
+                step("color", 1)
+            elif ch in ("-", "_", "["):
+                step("level", -1)
+            elif ch in ("+", "=", "]"):
+                step("level", 1)
+            elif ch == "r":
+                state["choices"].pop(el["name"], None)
+                state["sticky"].pop(el["name"], None)
+            elif ch == " ":
+                state["compare"] = True
+            elif ch == "#":
+                if el.get("fixed"):
+                    state["note"] = f"The {el['name']} has no color of its own in Codex. " + _FOLLOWS + "."
+                elif el.get("hex") is False:
+                    state["note"] = f"{el['name']} takes a strength, not one color."
+                else:
+                    typed = ask(f"Color for the {el['name']} (#RRGGBB, Esc to cancel):")
+                    if typed:
+                        typed = typed if typed.startswith("#") else "#" + typed
+                        if HEX.fullmatch(typed):
+                            state["choices"][el["name"]] = {"hex": typed.lower()}
+                        else:
+                            state["note"] = f"{typed} is not a color like #3a3f4b."
+            elif ch in ("n", "p"):
+                enter(state["at"] + (1 if ch == "n" else -1))
+                continue
+            elif ch in ("a", "x"):
+                name, look = names[state["at"]], build(state["base"], state["choices"])
+                note = ""
+                if ch == "x":
+                    note = ask(f"Why reject {name}? (Enter to skip the reason, Esc to cancel):")
+                    if note is None:
+                        paint()
+                        continue
+                before = {} if args.fresh else (done.get(name) or {}).get("choices") or {}
+                kept = {k: v for k, v in before.items() if k in ("background", "text") and k not in state["choices"]}
+                done.clear()
+                done.update(judge(look, "approve" if ch == "a" else "reject", note, {**kept, **state["choices"]}, codex))
+                state["note"] = (f"Approved {name}: saved exactly as shown." if ch == "a" else f"Rejected {name}.")
+                after_verdict()
+                continue
+            paint()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        out.write(RESET + "\x1b[?7h\x1b[?25h\x1b[?1049l")
+        out.flush()
+        forget(tty)
+    summary, _left = tally(done, names)
+    print(f"pane-colors: {summary}. This pane is back to its configured colors.")
+    if mirrors:
+        print("Mirrored panes keep the last look shown; `pane-colors --tty <device> reset` restores one.")
+
+
+# --------------------------------------------------------------------- main
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="pane-colors", description=__doc__.split("\n")[0],
+        epilog="`pane-colors <command> -h` shows a command's options.",
+    )
+    parser.add_argument("--version", action="version", version=f"pane-colors {VERSION}")
+    parser.add_argument("--tty", help="target this terminal device instead of the caller's pane")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    def knobs(command):
+        command.add_argument("--bg", metavar="#RRGGBB", help="pane background")
+        command.add_argument("--fg", metavar="#RRGGBB", help="default text color")
+        command.add_argument("--cursor", metavar="#RRGGBB", help="cursor color")
+        command.add_argument("--ansi", metavar="SLOT=#RRGGBB", action="append",
+                             help="one palette slot, 0-255 (0-15 are the ANSI colors); repeatable")
+        command.add_argument("--role", metavar="TOKEN=#RRGGBB", action="append",
+                             help="one of Claude Code's own colors, e.g. claude, inactive, "
+                                  "userMessageBackground (needs the Pane colors theme); repeatable")
+
+    apply = sub.add_parser("apply", help="apply a look: a preset or any Ghostty theme, with optional overrides")
+    apply.add_argument("look", nargs="+")
+    apply.add_argument("--original", action="store_true", help="the theme as Ghostty ships it, not the tuned version")
+    apply.add_argument("--agent", choices=AGENTS, help="apply the version for this agent (default: the one running in the pane)")
+    knobs(apply)
+    custom = sub.add_parser("set", help="change single colors and keep everything else")
+    knobs(custom)
+    sub.add_parser("reset", help="restore the colors from the Ghostty config")
+    themes = sub.add_parser("themes", help="list looks, optionally only those matching all the words")
+    themes.add_argument("words", nargs="*")
+    shown = sub.add_parser("show", help="print a look's colors")
+    shown.add_argument("look", nargs="+")
+    shown.add_argument("--original", action="store_true", help="the theme as Ghostty ships it, not the tuned version")
+    sub.add_parser("list", help="list your presets and the tuned themes")
+    sub.add_parser("preview", help="print a test card using this pane's current colors")
+    sub.add_parser("example", help="for an agent: the steps that show every kind of text in its own pane")
+    sub.add_parser("claude-theme", help="print the Claude Code theme file that makes its colors follow the pane")
+    sub.add_parser("roles", help="list Claude Code's colors that --role can set, with their slots")
+    rev = sub.add_parser("review", help="sign looks off one by one: status, next, approve, reject")
+    rev.add_argument("step", nargs="?", choices=("status", "next", "approve", "reject"), default="status")
+    rev.add_argument("note", nargs="*", help="why, for approve or reject")
+    tuner = sub.add_parser("tune", help="go through looks at the keyboard: step each element through colors, approve or reject")
+    tuner.add_argument("looks", nargs="*", help="looks to go through (default: the shortlist, from the first not yet judged)")
+    tuner.add_argument("--codex", action="store_true",
+                       help="tune how looks come out in Codex: saved as a separate Codex version of each look")
+    tuner.add_argument("--fresh", action="store_true",
+                       help="start each look over from the published theme and the default rules, ignoring what was saved for it")
+    tuner.add_argument("--mirror", metavar="TTY", action="append",
+                       help="also recolor this pane, e.g. one running Claude Code (its device: `pane-colors where`); repeatable")
+    sub.add_parser("info", help="show what this pane is wearing: the look, what was changed on top, and what follows it")
+    sub.add_parser("where", help="show the pane that would be targeted")
+    args = parser.parse_args()
+
+    if args.action in ("list", "themes"):
+        words = [squash(w) for w in getattr(args, "words", [])]
+        order = {"preset": 0, "tuned": 1, "theme": 2}
+        for display, kind, _path in sorted(set(catalog().values()), key=lambda e: (order[e[1]], e[0].lower())):
+            if args.action == "list" and kind == "theme":
+                continue
+            if all(w in squash(display) for w in words):
+                print(display if kind == "theme" else f"{display}  ({kind})")
+        return
+    if args.action == "show":
+        return show(load(" ".join(args.look), original=args.original), sys.stdout.isatty())
+    if args.action == "preview":
+        return preview()
+    if args.action == "example":
+        return example()
+    if args.action == "claude-theme":
+        return print(json.dumps(claude_theme(), indent=2))
+    if args.action == "roles":
+        for token, slot in ROLE_SLOTS.items():
+            print(f"{token:28} slot {slot}")
+        return
+
+    tty, how = resolve(args.tty)
+    if args.action == "where":
+        print(f"{tty}  ({how})")
+    elif args.action == "info":
+        info(tty, how, sys.stdout.isatty())
+    elif args.action == "review":
+        review(args, tty, how)
+    elif args.action == "tune":
+        tune(args, tty)
+    elif args.action == "apply":
+        look, chosen = override(load(" ".join(args.look), original=args.original), args)
+        look = with_roles(look, chosen)
+        if (args.agent or foreground_agent(tty)) == "codex":
+            look = override(for_codex(look), args)[0]      # asked-for colors still win over the Codex version
+        name = look["label"] + (f" ({version(look)})" if version(look) else "")
+        look["changed"] = named(args)
+        put_on(tty, how, look, name)
+        print(f"pane-colors: applied {name} on {tty} ({how})")
+    elif args.action == "set":
+        change, chosen = override({"palette": {}}, args)
+        for token, shade in chosen.items():
+            if token not in ROLE_SLOTS:
+                raise Fail(f"no Claude Code color named {token!r}. `pane-colors roles` lists them.")
+            change["palette"][ROLE_SLOTS[token]] = shade
+        send(tty, payload(change))
+        if change.get("background") or change.get("foreground"):
+            nudge(tty, is_light(change) if change.get("background") else False)
+        wearing = recall(tty)
+        if wearing:  # the change becomes part of what the pane is wearing
+            for key in ("background", "foreground", "cursor"):
+                if change.get(key):
+                    wearing[key] = change[key]
+            wearing["palette"].update(change["palette"])
+            wearing["claude"] = {**(wearing.get("claude") or {}), **chosen}
+            wearing["changed"] = (wearing.get("changed") or []) + [n for n in named(args) if n not in (wearing.get("changed") or [])]
+            remember(tty, wearing)
+        record(tty, "set", how)
+        print(f"pane-colors: applied custom colors on {tty} ({how})")
+    else:
+        send(tty, RESET)
+        nudge(tty, False)
+        forget(tty)
+        record(tty, "reset", how)
+        print(f"pane-colors: restored the configured colors on {tty} ({how})")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Fail as error:
+        record(None, "failed", str(error))
+        sys.exit(f"pane-colors: {error}")

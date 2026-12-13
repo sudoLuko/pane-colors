@@ -1,0 +1,15 @@
+{
+  "name": "pane-colors",
+  "description": "pane-colors: recolor the Ghostty pane a coding agent runs in, from chat.",
+  "owner": {
+    "name": "Luke Olson",
+    "url": "https://github.com/sudoLuko"
+  },
+  "plugins": [
+    {
+      "name": "pane-colors",
+      "source": "./",
+      "description": "Recolor the Ghostty pane this session runs in, from chat. Includes a theme that makes Claude Code's own colors follow the look."
+    }
+  ]
+}
