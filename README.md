@@ -126,6 +126,21 @@ Options for `apply` and `set`: `--bg`, `--fg`, `--cursor` (each `'#RRGGBB'`), `-
 
 Ghostty lets a program change a pane's colors at runtime: background, text, cursor and a 256-slot palette. `pane-colors` writes those to the pane's terminal device, found from the process that called it, never from window focus. Codex already draws nearly everything from those colors. Claude Code does not, so the **Pane colors** theme points each of its interface colors at a spare palette slot, and a look fills the slots. The [reference](docs/reference.md) covers what can and cannot be recolored, the default rules, and how a Codex pane is found.
 
+## What it runs and touches
+
+Everything happens on your Mac. There is no network access, no telemetry and no account.
+
+| It | What | Why |
+| --- | --- | --- |
+| Runs | `/bin/ps` | To find the terminal a session is in, and which program is running there |
+| Runs | `/usr/bin/osascript`, talking to Ghostty only | To read pane titles when Codex asks (that is how its pane is found), and to have Ghostty tell the agent that the colors changed |
+| Writes to | The pane's terminal device | The color escape sequences themselves |
+| Writes | `~/.local/state/pane-colors/` | A log with one line per action (time, terminal, look) and the look each pane is wearing |
+| Writes | `~/.config/pane-colors/` | Only when you save something: looks you approve in `tune`, your verdicts, your own presets |
+| Reads | Ghostty's theme files, its own `tuned/` looks, and the theme name in `~/.claude/settings.json` | To resolve a look by name, and for `pane-colors info` |
+
+`pane-colors example` also has the agent write one small scratch file in the system's temporary folder so that a diff is on screen. The installer's changes are listed in the [reference](docs/reference.md#what-is-installed-where). The [privacy statement](docs/privacy.md) says the same in one paragraph.
+
 ## Limits
 
 - macOS and Ghostty only. tmux and other multiplexers are not handled.
@@ -143,6 +158,10 @@ Ghostty lets a program change a pane's colors at runtime: background, text, curs
 ```
 
 It removes the links, the theme file and the Codex rule, and tells you about the two settings it leaves for you. Then delete `~/.pane-colors`.
+
+## Support
+
+Questions and bug reports go to [GitHub issues](https://github.com/sudoLuko/pane-colors/issues). For a bug, include the output of `pane-colors info` and the versions of Ghostty and of the agent you use.
 
 ## Credits
 

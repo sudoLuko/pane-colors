@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 (2026-12-12)
+
+- Fixed: `npx skills add` and other installers with a strict YAML parser found no skill, because the skill's description was not quoted. Claude Code and Codex were not affected.
+- README: the looks page is linked near the top; it says plainly that most themes are not hand-tuned; new sections on what the tool runs and touches, and on support.
+- A privacy statement at `docs/privacy.md`: nothing is collected or sent.
+
 ## 0.1.0 (2026-12-12)
 
 First version.

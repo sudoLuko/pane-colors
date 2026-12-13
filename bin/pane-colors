@@ -35,7 +35,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ROOT = Path(os.path.realpath(__file__)).parent.parent     # this file is bin/pane-colors
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "pane-colors"

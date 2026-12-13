@@ -1,6 +1,6 @@
 {
   "name": "pane-colors",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Recolor the Ghostty pane this session runs in, from chat: \"make this pane Dracula\". Includes a theme that makes Claude Code's own colors follow the look.",
   "author": {
     "name": "Luke Olson",
