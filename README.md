@@ -63,6 +63,8 @@ The command is then available to Claude but not at your own shell prompt, and Co
 
 **With a skill installer** such as `npx skills add sudoLuko/pane-colors`. This installs the skill only; the skill tells the agent how to get the command if it is missing.
 
+**Plugin directories.** pane-colors is not listed in Anthropic's or OpenAI's plugin directories for now. Anthropic's accepts a plugin that ships a program only from verified organizations, and OpenAI's is built around plugins that do not depend on a local command. Install it from this repository with one of the routes above.
+
 ## Use
 
 From a session, in plain words:

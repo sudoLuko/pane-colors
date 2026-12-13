@@ -15,8 +15,5 @@
     "theme",
     "colors",
     "codex"
-  ],
-  "network": {
-    "hosts": []
-  }
+  ]
 }
