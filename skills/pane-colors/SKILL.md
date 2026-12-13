@@ -1,8 +1,8 @@
 ---
 name: pane-colors
-description: Recolor the terminal pane this session is displayed in, or restore its usual colors. Use when the user asks to make, turn, theme or color "this pane", "this tab", "this terminal" or "this window": a named palette (Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night, Solarized and hundreds more), one of their own saved looks, a custom mix of background, text and accent colors, or a reset to the normal colors. Also use when they ask for the pane-colors example, sample or demo: a message showing every kind of text, to compare looks by. Also use when they ask which look or colors this pane has now, or say "pane-colors info". A message that is only a pane-colors command ("pane-colors info", "pane-colors example", "pane-colors reset") is a request to run it in this pane, never a question about the pane-colors project.
+description: 'Recolor the terminal pane this session is displayed in, or restore its usual colors. Use when the user asks to make, turn, theme or color "this pane", "this tab", "this terminal" or "this window": a named palette (Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night, Solarized and hundreds more), one of their own saved looks, a custom mix of background, text and accent colors, or a reset to the normal colors. Also use when they ask for the pane-colors example, sample or demo: a message showing every kind of text, to compare looks by. Also use when they ask which look or colors this pane has now, or say "pane-colors info". A message that is only a pane-colors command ("pane-colors info", "pane-colors example", "pane-colors reset") is a request to run it in this pane, never a question about the pane-colors project.'
 allowed-tools: Bash(pane-colors *)
-compatibility: macOS with the Ghostty terminal (1.4 or later). Needs the pane-colors command on PATH; it is part of the same project as this skill.
+compatibility: 'macOS with the Ghostty terminal (1.4 or later). Needs the pane-colors command on PATH; it is part of the same project as this skill.'
 ---
 
 # Pane colors
