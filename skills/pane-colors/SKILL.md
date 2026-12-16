@@ -1,6 +1,6 @@
 ---
 name: pane-colors
-description: 'Recolor the terminal pane this session is displayed in, or restore its usual colors. Use when the user asks to make, turn, theme or color "this pane", "this tab", "this terminal" or "this window": a named palette (Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night, Solarized and hundreds more), one of their own saved looks, a custom mix of background, text and accent colors, or a reset to the normal colors. Also use when they ask for the pane-colors example, sample or demo: a message showing every kind of text, to compare looks by. Also use when they ask which look or colors this pane has now, or say "pane-colors info". A message that is only a pane-colors command ("pane-colors info", "pane-colors example", "pane-colors reset") is a request to run it in this pane, never a question about the pane-colors project.'
+description: 'Recolor the terminal pane this session is displayed in, or restore its usual colors. Use when the user asks to make, turn, theme or color "this pane", "this tab", "this terminal" or "this window": a named palette (Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night, Solarized and hundreds more), one of their own saved looks, a custom mix of background, text and accent colors, or a reset to the normal colors. Also use when they ask for the pane-colors example, sample or demo: a message showing every kind of text, to compare looks by. Also use when they ask which look or colors this pane has now, or say "pane-colors info". Also use when they want a look kept as a favorite, their favorites listed, or a random look ("surprise me"). A message that is only a pane-colors command ("pane-colors info", "pane-colors example", "pane-colors reset") is a request to run it in this pane, never a question about the pane-colors project.'
 allowed-tools: Bash(pane-colors *)
 compatibility: 'macOS with the Ghostty terminal (1.4 or later). Needs the pane-colors command on PATH; it is part of the same project as this skill.'
 ---
@@ -19,6 +19,10 @@ compatibility: 'macOS with the Ghostty terminal (1.4 or later). Needs the pane-c
 | Their usual colors back | `pane-colors reset` |
 | What exists | `pane-colors themes <word>` (search), `pane-colors show <name>` (its colors) |
 | What this pane is wearing: "which look is this?", "what did I change?" | `pane-colors info` |
+| A look kept as a favorite: "save this one", "add Carbonfox to my favorites" | `pane-colors favorite` for the look the pane has on, `pane-colors favorite carbonfox` for a named one |
+| A favorite for one agent only: "favorite this just for Codex", "only in Claude" | `pane-colors favorite [name] --codex` or `--claude`. Without the user saying so, leave the option out: the favorite then counts everywhere |
+| A favorite taken off, or their favorites listed | `pane-colors unfavorite [name]` (with `--codex` or `--claude`: off for that agent only), `pane-colors favorites` |
+| A look they do not choose: "surprise me", "something different", "one of my favorites" | `pane-colors random`, or `pane-colors random --favorites` to pick among their favorites only |
 
 `apply` replaces the whole look: background, text, cursor and the 16 ANSI colors. Use it whenever a palette is named, with options for the parts the user wants different. `set` changes only what its options name.
 
@@ -26,7 +30,7 @@ compatibility: 'macOS with the Ghostty terminal (1.4 or later). Needs the pane-c
 
 Any theme that ships with Ghostty works (about 800), plus the user's own presets. Spacing, case and punctuation do not matter. Common short names go to the usual variant: `gruvbox`, `catppuccin`, `solarized dark`, `solarized light`, `one dark`, `monokai`, `everforest`, `kanagawa`.
 
-About fifty popular themes are applied in a tuned version, with lightness adjusted so Claude Code's text stays readable; the result line says "(tuned)". Add `--original` only if the user asks for the theme exactly as published. `pane-colors list` shows the tuned set, which is the best place to pick from when the user leaves the choice to you.
+About fifty popular themes are applied in a tuned version, with lightness adjusted so Claude Code's text stays readable; the result line says "(tuned)". Add `--original` only if the user asks for the theme exactly as published. `pane-colors list` shows the tuned set, which is the best place to pick from when the user leaves the choice to you. The user's favorites come first in it, marked with a ★: prefer those.
 
 If a name matches several looks, the command lists them and changes nothing. Pick the one the user most plausibly meant when it is clear (they said "light", or named the variant); otherwise ask.
 

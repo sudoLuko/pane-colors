@@ -76,6 +76,7 @@ From a session, in plain words:
 | "Make the accent pink" / "prompt block darker" | One element changes, the rest stays |
 | "Show me the pane-colors example" | The agent prints one message with every kind of text, so you can compare looks in place |
 | "Which look is this?" | The look the pane is wearing and what you changed on it |
+| "Add this one to my favorites" / "surprise me with one of my favorites" | The look is kept as a favorite; a random one of them is applied |
 | "Restore my usual colors" | Back to the colors in your Ghostty config |
 
 Or by hand at any shell prompt: `pane-colors apply nord`, `pane-colors reset`.
@@ -84,7 +85,7 @@ Colors belong to the pane, not the session: they stay until you reset them or cl
 
 ## The looks
 
-[The looks page](https://sudoluko.github.io/pane-colors/) shows each one as Claude Code and Codex draw it. `pane-colors list` shows the hand-tuned looks and `pane-colors themes [words]` searches all of them.
+[The looks page](https://sudoluko.github.io/pane-colors/) shows each one as Claude Code and Codex draw it. `pane-colors list` shows the hand-tuned looks and `pane-colors themes [words]` searches all of them. Looks you mark with `pane-colors favorite` come first in both, with a ★.
 
 | Batch | Looks | What you get |
 | --- | --- | --- |
@@ -117,7 +118,9 @@ Don't like how a look came out? Run `pane-colors tune Dracula` in a plain termin
 | `pane-colors set [options]` | Change only the colors named in the options |
 | `pane-colors reset` | Return to the colors in the Ghostty config |
 | `pane-colors info` | What this pane is wearing, what was changed on top, and which of the agent's colors follow it |
-| `pane-colors list`, `themes [words]`, `show <name>` | The hand-tuned looks, a search of all looks, one look's colors |
+| `pane-colors list`, `themes [words]`, `show <name>` | The hand-tuned looks, a search of all looks, one look's colors. Your favorites come first, marked with a ★ |
+| `pane-colors favorite [name]`, `unfavorite [name]`, `favorites` | Keep a look as a favorite, take one off, list them. With no name, the look the pane has on. `--claude` or `--codex` keeps it for that agent only |
+| `pane-colors random [--favorites]` | Apply a look picked at random from what `list` shows, or from your favorites only |
 | `pane-colors tune [looks] [--codex]` | Change looks live with the arrow keys and save them |
 | `pane-colors example` | For an agent: the steps that put every kind of text it draws on screen, so looks can be compared in place |
 | `pane-colors preview` | A test card in the pane's current colors |
@@ -138,7 +141,7 @@ Everything happens on your Mac. There is no network access, no telemetry and no 
 | Runs | `/usr/bin/osascript`, talking to Ghostty only | To read pane titles when Codex asks (that is how its pane is found), and to have Ghostty tell the agent that the colors changed |
 | Writes to | The pane's terminal device | The color escape sequences themselves |
 | Writes | `~/.local/state/pane-colors/` | A log with one line per action (time, terminal, look) and the look each pane is wearing |
-| Writes | `~/.config/pane-colors/` | Only when you save something: looks you approve in `tune`, your verdicts, your own presets |
+| Writes | `~/.config/pane-colors/` | Only when you save something: looks you approve in `tune`, your verdicts, your own presets, your favorites |
 | Reads | Ghostty's theme files, its own `tuned/` looks, and the theme name in `~/.claude/settings.json` | To resolve a look by name, and for `pane-colors info` |
 
 `pane-colors example` also has the agent write one small scratch file in the system's temporary folder so that a diff is on screen. The installer's changes are listed in the [reference](docs/reference.md#what-is-installed-where). The [privacy statement](docs/privacy.md) says the same in one paragraph.

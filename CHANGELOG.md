@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 (2026-12-16)
+
+- Favorites: `pane-colors favorite <look>` keeps a look as a favorite, and with no name it keeps the one the pane has on. `pane-colors unfavorite` takes one off and `pane-colors favorites` lists them.
+- A favorite counts in every pane unless it is kept for one agent: `pane-colors favorite <look> --codex` or `--claude`. A look can suit one agent and not the other. A pane running Codex then shows and picks from the favorites kept everywhere plus Codex's own, and the same for Claude Code.
+- `pane-colors list` and `pane-colors themes` put favorites first, marked with a ★. `pane-colors info` marks the look when it is one.
+- `pane-colors random` applies a look picked at random from what `list` shows; `--favorites` picks among your favorites only. The look already on is not picked again when there is another.
+- Favorites are kept in `~/.config/pane-colors/favorites.json`, outside the install.
+
 ## 0.1.1 (2026-12-12)
 
 - Fixed: `npx skills add` and other installers with a strict YAML parser found no skill, because the skill's description was not quoted. Claude Code and Codex were not affected.

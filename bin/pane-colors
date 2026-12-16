@@ -7,6 +7,10 @@
     pane-colors set --fg '#e6e6e6'             change single colors, keep the rest
     pane-colors reset                          back to the colors in the Ghostty config
     pane-colors themes [words]                 search the available looks
+    pane-colors favorite [name]                keep a look as a favorite (no name: the one this pane has on);
+                                               --claude or --codex keeps it for that agent only
+    pane-colors favorites                      list them; `unfavorite [name]` takes one off
+    pane-colors random [--favorites]           apply a look picked at random
     pane-colors show <name>                    print a look's colors
     pane-colors preview                        print a test card in this pane
     pane-colors example                        for an agent: show every kind of text it draws
@@ -28,6 +32,7 @@ Colors are sent as xterm OSC 10/11/12/4 sequences written to the pane's TTY.
 import argparse
 import json
 import os
+import random
 import re
 import stat
 import subprocess
@@ -35,7 +40,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 ROOT = Path(os.path.realpath(__file__)).parent.parent     # this file is bin/pane-colors
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "pane-colors"
@@ -61,6 +66,7 @@ TTY = re.compile(r"/dev/ttys\d+")
 THREAD = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 RESET = "\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\x1b]104\x1b\\"
 AGENTS = ("claude", "codex")
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
 # What people call a palette, where Ghostty's theme file is named differently
 # or comes in several variants. Only used when the name is not itself a look.
 ALIASES = {
@@ -816,10 +822,12 @@ def info(tty, how, colorful):
     agent = foreground_agent(tty)
     look = None if outdated(tty) else recall(tty)
     rows = [("Pane", f"{tty}  ({how})"),
-            ("Agent", {"claude": "Claude Code", "codex": "Codex"}.get(agent, "none in the foreground"))]
+            ("Agent", AGENT_NAMES.get(agent, "none in the foreground"))]
     if look:
         kind = look.get("version") or ("your preset" if look.get("kind") == "preset" else "as published")
-        rows.append(("Look", f"{look.get('label') or 'custom colors'} ({kind})"))
+        scope = {squash(entry[0]): scope for entry, scope in favorites(agent)}.get(squash(look.get("label") or ""))
+        mark = "" if not scope else f"  {star()} favorite" + ("" if scope == EVERYWHERE else f" ({AGENT_NAMES[scope]} only)")
+        rows.append(("Look", f"{look.get('label') or 'custom colors'} ({kind}){mark}"))
         if look.get("changed"):
             rows.append(("Changed", ", ".join(look["changed"]) + "  (asked for on top of the look)"))
         shades = [(word, look.get(key)) for word, key in
@@ -853,6 +861,239 @@ def put_on(tty, how, look, name):
     nudge(tty, is_light(look))
     remember(tty, look)
     record(tty, name, how)
+
+
+# ------------------------------------------------------------------ favorites
+#
+# The looks you come back to. `favorite` adds one, `list` and `themes` put them first with
+# a star, and `random --favorites` picks among them. A favorite counts everywhere unless it
+# was kept for one agent (`--claude`, `--codex`): a look can suit one and not the other.
+# They are kept by name in your config folder, never inside the install.
+
+FAVORITES = CONFIG / "pane-colors/favorites.json"
+STAR = "★"
+EVERYWHERE = "everywhere"
+SCOPES = (EVERYWHERE,) + AGENTS
+
+
+def star():
+    """The mark for a favorite: a star, or an asterisk where the output cannot carry one."""
+    try:
+        STAR.encode(sys.stdout.encoding or "utf-8")
+        return STAR
+    except (UnicodeError, LookupError):
+        return "*"
+
+
+def among(names, name):
+    return [known for known in names if squash(known) == squash(name)]
+
+
+def tidy(marks):
+    """One place per look: a favorite kept for every agent is a favorite everywhere."""
+    for name in marks[AGENTS[0]]:
+        if all(among(marks[agent], name) for agent in AGENTS) and not among(marks[EVERYWHERE], name):
+            marks[EVERYWHERE].append(name)
+    for scope in SCOPES:
+        kept = []
+        for name in marks[scope]:
+            if not among(kept, name) and not (scope != EVERYWHERE and among(marks[EVERYWHERE], name)):
+                kept.append(name)
+        marks[scope] = kept
+    return marks
+
+
+def read_favorites(strict=False):
+    """{"everywhere": [names], "claude": [...], "codex": [...]}, each in the order added. A
+    plain list of names is read as favorites everywhere. `strict` refuses a file it cannot
+    use in full, so a command that is about to rewrite it never loses what was there."""
+    marks, why = {scope: [] for scope in SCOPES}, None
+    try:
+        data = json.loads(FAVORITES.read_text())
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as error:
+        data, why = {}, error
+    if isinstance(data, list):
+        data = {EVERYWHERE: data}
+    if not isinstance(data, dict):
+        data, why = {}, f"it should hold look names under {', '.join(SCOPES)}"
+    for key, names in data.items():
+        if key not in SCOPES:
+            why = f"it has {key!r}, which is not one of {', '.join(SCOPES)}"
+        elif not (isinstance(names, list) and all(isinstance(name, str) for name in names)):
+            why = f"{key!r} should be a list of look names"
+        else:
+            marks[key] = list(names)
+    if why and strict:
+        raise Fail(f"cannot use {FAVORITES}: {why}. Fix or delete it.")
+    return tidy(marks)
+
+
+def save_favorites(marks):
+    try:
+        FAVORITES.parent.mkdir(parents=True, exist_ok=True)
+        draft = FAVORITES.with_name(FAVORITES.name + ".new")
+        draft.write_text(json.dumps(tidy(marks), indent=2, ensure_ascii=False) + "\n")
+        os.replace(draft, FAVORITES)
+    except OSError as error:
+        raise Fail(f"cannot write {FAVORITES}: {error}")
+
+
+def scope_of(marks, name):
+    """Where a look is a favorite: "everywhere", one agent, or None."""
+    return next((scope for scope in SCOPES if among(marks[scope], name)), None)
+
+
+def favorites(agent=None, known=None):
+    """[(catalog entry, scope)] for the favorites that count in a pane running `agent`: those
+    kept everywhere and that agent's own. With no agent, every favorite counts. One whose
+    look is gone (a preset you deleted, a theme Ghostty dropped) stays on file and is left
+    out here."""
+    known, marks, found = known or catalog(), read_favorites(), {}
+    for scope in SCOPES:
+        if agent is None or scope in (EVERYWHERE, agent):
+            for name in marks[scope]:
+                if squash(name) in known:
+                    found.setdefault(known[squash(name)], scope)
+    return sorted(found.items(), key=lambda item: item[0][0].lower())
+
+
+def asking_agent(explicit=None):
+    """The agent whose favorites to show: the one in the calling pane, or None at a plain
+    prompt. Only looked up when some favorite is kept for one agent."""
+    marks = read_favorites()
+    if not any(marks[agent] for agent in AGENTS):
+        return None
+    try:
+        return foreground_agent(resolve(explicit)[0])
+    except Fail:        # a Codex session whose pane cannot be found is still a Codex session
+        callers = [os.path.basename(command.split()[0]) for _pid, _ppid, _tty, command in ancestors(os.getppid()) if command.split()]
+        return "codex" if "codex" in callers or os.environ.get("CODEX_THREAD_ID") else None
+
+
+def row(entry, scope=EVERYWHERE, gone=False):
+    display, kind, _path = entry
+    notes = ["not installed any more"] if gone else [] if kind == "theme" else [kind]
+    if scope != EVERYWHERE:
+        notes.append(f"{AGENT_NAMES[scope]} only")
+    return display + (f"  ({', '.join(notes)})" if notes else "")
+
+
+def how_many(marks):
+    count = marks if isinstance(marks, int) else sum(len(names) for names in marks.values())
+    return f"{count} favorite" + ("" if count == 1 else "s")
+
+
+def listing(words=(), everything=False, agent=None):
+    """The lines of `list` (your presets, the tuned looks, your favorites) and of `themes`
+    (every look): the favorites that count in this pane first with a star, then the rest by
+    kind and name."""
+    known = catalog()
+    mine = favorites(agent, known)
+    words = [squash(word) for word in words]
+    wanted = lambda entry: all(word in squash(entry[0]) for word in words)
+    order = {"preset": 0, "tuned": 1, "theme": 2}
+    rest = sorted(set(known.values()) - {entry for entry, _scope in mine}, key=lambda entry: (order[entry[1]], entry[0].lower()))
+    starred = [f"{star()} {row(entry, scope)}" for entry, scope in mine if wanted(entry)]
+    plain = [row(entry) for entry in rest if wanted(entry) and (everything or entry[1] != "theme")]
+    return starred + [("  " if starred else "") + line for line in plain]     # names stay in one column
+
+
+def worn(tty):
+    """The name of the look this pane has on (None without one), and whether colors were changed on top."""
+    look = None if outdated(tty) else recall(tty)
+    return (look or {}).get("label"), bool((look or {}).get("changed"))
+
+
+def favorite(words, explicit, add, only=None):
+    """`favorite` and `unfavorite`: by name, or with no name the look this pane has on.
+    `only` is an agent: keep the look for that agent alone, or take it off for that agent."""
+    marks, known, note = read_favorites(strict=True), catalog(), ""
+    asked = " ".join(words)
+    if not asked:
+        tty, _how = resolve(explicit)
+        asked, changed = worn(tty)
+        if not asked:
+            raise Fail("this pane has no look applied, so name one: `pane-colors favorite <look>`")
+        note = "; that is the look as it comes, without the colors you changed on top" if changed and add else ""
+    on_file = among([name for scope in SCOPES for name in marks[scope]], asked)
+    display = on_file[0] if on_file else find(asked, known)[0]         # one on file can go even if its look is gone
+    was, here = scope_of(marks, display), AGENT_NAMES.get(only)
+    others = [agent for agent in AGENTS if agent != only]
+
+    def move(*scopes):
+        for scope in SCOPES:
+            marks[scope] = [name for name in marks[scope] if squash(name) != squash(display)]
+        for scope in scopes:
+            marks[scope].append(display)
+        save_favorites(marks)
+        return how_many(marks)
+
+    say = lambda text: print(f"pane-colors: {display} {text}")
+    if add:
+        if was == EVERYWHERE and only:
+            return say(f"is already a favorite everywhere, {here} included. To keep it for {here} only: "
+                       f"`pane-colors unfavorite \"{display}\" --{others[0]}`")
+        if was == (only or EVERYWHERE):
+            return say("is already a favorite" + (f" in {here}" if only else ""))
+        if was:                                       # kept for one agent, now wanted more widely
+            move(EVERYWHERE)
+            return say(f"is now a favorite everywhere (it was one in {AGENT_NAMES[was]} only){note}")
+        return say(f"is now a favorite{f' in {here} only' if only else ''} ({move(only or EVERYWHERE)}){note}")
+    if not was:
+        return say("is not a favorite")
+    if not only or was == only:
+        return say(f"is no longer a favorite ({move()} left)")
+    if was != EVERYWHERE:
+        return say(f"is not a favorite in {here} (it is one in {AGENT_NAMES[was]} only)")
+    move(*others)
+    say(f"is no longer a favorite in {here}; it still is in {' and '.join(AGENT_NAMES[agent] for agent in others)}")
+
+
+def show_favorites(agent=None):
+    """Every favorite, each one kept for a single agent labelled. The star marks those that
+    count in this pane."""
+    known, marks = catalog(), read_favorites(strict=True)
+    rows = sorted(((name, scope) for scope in SCOPES for name in marks[scope]), key=lambda item: item[0].lower())
+    if not rows:
+        return print("no favorites yet: `pane-colors favorite <look>` adds one, and with no name it adds the look this pane has on")
+    for name, scope in rows:
+        entry = known.get(squash(name))
+        text = row(entry, scope) if entry else row((name, "theme", None), scope, gone=True)
+        print((f"{star()} " if agent is None or scope in (EVERYWHERE, agent) else "  ") + text)
+
+
+def pick(tty, only_favorites, agent=None):
+    """A look chosen at random, and what it was chosen from: the favorites that count in this
+    pane, or what `list` shows. The look the pane already has on is left out when there is
+    another to pick."""
+    known = catalog()
+    mine = [entry for entry, _scope in favorites(agent, known)]
+    if only_favorites:
+        if not mine:
+            kept = sum(len(names) for names in read_favorites().values())
+            raise Fail(f"none of your {how_many(kept)} can be picked here: kept for another agent only, or the look is gone. "
+                       "`pane-colors favorites` shows them." if kept else
+                       "no favorites to pick from yet. `pane-colors favorite <look>` adds one.")
+        pool, source = mine, f"your {how_many(len(mine))}" + (f" for {AGENT_NAMES[agent]}" if agent else "")
+    else:
+        pool = sorted({entry for entry in known.values() if entry[1] != "theme"} | set(mine))
+        source = f"{len(pool)} looks"
+    on = squash(worn(tty)[0] or "")
+    return random.choice([entry for entry in pool if squash(entry[0]) != on] or pool), source
+
+
+def apply_look(tty, how, name, args):
+    """Put a named look on the pane, with any colors the command line asked for on top."""
+    look, chosen = override(load(name, original=args.original), args)
+    look = with_roles(look, chosen)
+    if (args.agent or foreground_agent(tty)) == "codex":
+        look = override(for_codex(look), args)[0]      # asked-for colors still win over the Codex version
+    name = look["label"] + (f" ({version(look)})" if version(look) else "")
+    look["changed"] = named(args)
+    put_on(tty, how, look, name)
+    return name
 
 
 # ------------------------------------------------------------------ review
@@ -1710,7 +1951,22 @@ def main():
     shown = sub.add_parser("show", help="print a look's colors")
     shown.add_argument("look", nargs="+")
     shown.add_argument("--original", action="store_true", help="the theme as Ghostty ships it, not the tuned version")
-    sub.add_parser("list", help="list your presets and the tuned themes")
+    sub.add_parser("list", help="list your favorites, your presets and the tuned themes")
+    fav = sub.add_parser("favorite", help="keep a look as a favorite: by name, or with no name the one this pane has on")
+    fav.add_argument("look", nargs="*")
+    one = fav.add_mutually_exclusive_group()
+    one.add_argument("--claude", dest="only", action="store_const", const="claude", help="a favorite in Claude Code only")
+    one.add_argument("--codex", dest="only", action="store_const", const="codex", help="a favorite in Codex only")
+    unfav = sub.add_parser("unfavorite", help="take a look off your favorites: by name, or the one this pane has on")
+    unfav.add_argument("look", nargs="*")
+    one = unfav.add_mutually_exclusive_group()
+    one.add_argument("--claude", dest="only", action="store_const", const="claude", help="take it off for Claude Code only")
+    one.add_argument("--codex", dest="only", action="store_const", const="codex", help="take it off for Codex only")
+    sub.add_parser("favorites", help="list your favorite looks")
+    lucky = sub.add_parser("random", help="apply a look picked at random from what `list` shows")
+    lucky.add_argument("--favorites", action="store_true", help="pick among your favorites only")
+    lucky.add_argument("--agent", choices=AGENTS, help="apply the version for this agent (default: the one running in the pane)")
+    lucky.set_defaults(bg=None, fg=None, cursor=None, ansi=None, role=None, original=False)
     sub.add_parser("preview", help="print a test card using this pane's current colors")
     sub.add_parser("example", help="for an agent: the steps that show every kind of text in its own pane")
     sub.add_parser("claude-theme", help="print the Claude Code theme file that makes its colors follow the pane")
@@ -1731,14 +1987,11 @@ def main():
     args = parser.parse_args()
 
     if args.action in ("list", "themes"):
-        words = [squash(w) for w in getattr(args, "words", [])]
-        order = {"preset": 0, "tuned": 1, "theme": 2}
-        for display, kind, _path in sorted(set(catalog().values()), key=lambda e: (order[e[1]], e[0].lower())):
-            if args.action == "list" and kind == "theme":
-                continue
-            if all(w in squash(display) for w in words):
-                print(display if kind == "theme" else f"{display}  ({kind})")
-        return
+        return print("\n".join(listing(getattr(args, "words", []), args.action == "themes", asking_agent(args.tty))))
+    if args.action == "favorites":
+        return show_favorites(asking_agent(args.tty))
+    if args.action in ("favorite", "unfavorite"):
+        return favorite(args.look, args.tty, args.action == "favorite", args.only)
     if args.action == "show":
         return show(load(" ".join(args.look), original=args.original), sys.stdout.isatty())
     if args.action == "preview":
@@ -1762,14 +2015,12 @@ def main():
     elif args.action == "tune":
         tune(args, tty)
     elif args.action == "apply":
-        look, chosen = override(load(" ".join(args.look), original=args.original), args)
-        look = with_roles(look, chosen)
-        if (args.agent or foreground_agent(tty)) == "codex":
-            look = override(for_codex(look), args)[0]      # asked-for colors still win over the Codex version
-        name = look["label"] + (f" ({version(look)})" if version(look) else "")
-        look["changed"] = named(args)
-        put_on(tty, how, look, name)
+        name = apply_look(tty, how, " ".join(args.look), args)
         print(f"pane-colors: applied {name} on {tty} ({how})")
+    elif args.action == "random":
+        entry, source = pick(tty, args.favorites, args.agent or foreground_agent(tty))
+        name = apply_look(tty, how, entry[0], args)
+        print(f"pane-colors: applied {name} on {tty} ({how}), picked at random from {source}")
     elif args.action == "set":
         change, chosen = override({"palette": {}}, args)
         for token, shade in chosen.items():

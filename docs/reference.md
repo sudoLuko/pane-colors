@@ -56,6 +56,27 @@ A preset is a JSON file. Everything is optional:
 
 `base` is any other look; the rest overrides it. `ansi` is either a list of 16 colors or slot-to-color pairs; `palette` takes pairs for slots up to 255.
 
+## Favorites and random looks
+
+`pane-colors favorite <name>` keeps a look as a favorite; any look can be one, tuned or not. With no name it keeps the look the pane has on, which is the look as it comes, without colors changed on top with `set`. `pane-colors unfavorite [name]` takes one off and `pane-colors favorites` lists them.
+
+Favorites come first in `pane-colors list` and `pane-colors themes`, marked with a ★ (an asterisk where the output cannot carry a star), and `pane-colors info` marks the look when it is one.
+
+A favorite counts everywhere unless you keep it for one agent, since a look can suit Claude Code and not Codex, or the reverse:
+
+| Command | Result |
+| --- | --- |
+| `pane-colors favorite nord` | A favorite everywhere |
+| `pane-colors favorite nord --codex` | A favorite in Codex only (`--claude` for Claude Code only) |
+| `pane-colors unfavorite nord` | No longer a favorite anywhere |
+| `pane-colors unfavorite nord --claude` | Off for Claude Code; a favorite everywhere becomes one in Codex only |
+
+A pane running Codex stars and picks from the favorites kept everywhere plus Codex's own, and a pane running Claude Code the same with its own. At a plain shell prompt every favorite counts. `pane-colors favorites` always lists all of them, with `Codex only` or `Claude Code only` beside those kept for one agent, and stars the ones that count in the pane it was run in.
+
+They are kept by name in `~/.config/pane-colors/favorites.json`, which you can edit: three lists named `everywhere`, `claude` and `codex`. A favorite whose look is gone, such as a preset you deleted, stays on file until you take it off.
+
+`pane-colors random` applies a look picked at random from what `list` shows: your presets, the hand-tuned looks and your favorites. `--favorites` picks among the favorites that count in the pane. The look the pane already has on is not picked again when there is another to choose.
+
 ## What can and cannot be recolored
 
 Ghostty accepts 259 colors per pane at runtime, and `pane-colors` can set all of them:
@@ -127,6 +148,6 @@ Colors are xterm OSC 10/11/12/4 sequences written to the pane's TTY device; rese
 | Codex allow rule | `~/.codex/rules/pane-colors.rules` | Runs this one executable outside the command sandbox with no prompt. The sandbox otherwise blocks the terminal device and AppleScript |
 | Codex title setting | `terminal_title` under `[tui]` in `~/.codex/config.toml` | Adds `thread-id` to the pane title (shown as the first 29 characters + `...`) |
 
-Your own files are never inside the clone: presets in `~/.config/pane-colors/presets/`, looks you tuned in `~/.config/pane-colors/tuned/`, and a log of actions in `~/.local/state/pane-colors/`.
+Your own files are never inside the clone: presets in `~/.config/pane-colors/presets/`, looks you tuned in `~/.config/pane-colors/tuned/`, your favorites in `~/.config/pane-colors/favorites.json`, and a log of actions in `~/.local/state/pane-colors/`.
 
 `./uninstall.sh` removes the links, the Claude Code theme file and the Codex rule. It leaves `terminal_title` in `~/.codex/config.toml` alone and tells you how to take it out, and it reminds you to pick another theme in Claude Code's `/theme` if Pane colors was selected.
