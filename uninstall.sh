@@ -24,5 +24,5 @@ fi
 if grep -q '^terminal_title *=.*thread-id' ~/.codex/config.toml 2>/dev/null; then
   echo "note     ~/.codex/config.toml still has thread-id in terminal_title. It is harmless; remove it there if you like."
 fi
-echo "note     your own presets and tuned looks (~/.config/pane-colors) and the log (~/.local/state/pane-colors) were left alone."
+echo "note     your own presets, tuned looks and favorites (~/.config/pane-colors) and the log (~/.local/state/pane-colors) were left alone."
 echo "note     a pane that is still recolored keeps its colors until it is closed."

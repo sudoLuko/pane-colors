@@ -32,11 +32,12 @@ Start `claude` or `codex` in [Ghostty](https://ghostty.org) as usual and say "ma
 - **Everything follows the look.** A small Claude Code theme makes Claude's own interface colors (prompt block, gray text, borders, accent, diffs) part of the look, not just the background.
 - **You can tune any look yourself**, live in the pane, with the arrow keys.
 - **Codex too**, with its own tuned version of a look when you want one.
+- **Keep your favorites.** Star the looks you like, for one agent or both, and ask for a random one.
 - **Small.** One Python file and a skill. Nothing to install beyond what macOS already has.
 
 ## Install
 
-You need macOS, Ghostty 1.4 or later, and Claude Code or Codex (tested with Claude Code 2.1.346 and Codex 0.177.3). The command uses the Python 3 at `/usr/bin/python3` that comes with Apple's command line tools.
+You need macOS, Ghostty 1.4 or later, and Claude Code or Codex (tested with Claude Code 2.1.349 and Codex 0.178.0). The command uses the Python 3 at `/usr/bin/python3` that comes with Apple's command line tools.
 
 ```
 git clone https://github.com/sudoLuko/pane-colors.git ~/.pane-colors
